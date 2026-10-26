@@ -185,6 +185,10 @@ def main() -> None:
     if len(content) < THRESHOLD:
         _empty_pass()
         return
+    # sortie déjà bornée avant exécution (borne_sortie.py) : la complète est déjà rangée, ne pas stocker l'extrait
+    if "[token-savior:borne]" in content:
+        _empty_pass()
+        return
 
     # Lazy import — keep hook startup cheap when the threshold short-circuits
     try:

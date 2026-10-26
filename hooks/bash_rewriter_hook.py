@@ -64,7 +64,7 @@ def _audit(entry: dict) -> None:
 
 
 def main() -> None:
-    if os.environ.get("TS_BASH_REWRITE") != "1":
+    if os.environ.get("TS_BASH_REWRITE") != "1" and os.environ.get("TS_BASH_BORNE") != "1":
         _pass_through()
         return
     raw = sys.stdin.read()
@@ -93,26 +93,36 @@ def main() -> None:
         _pass_through()
         return
 
-    new_command, reason = rewrite(command)
-    if reason is None or new_command == command:
+    new_command, reason = rewrite(command) if os.environ.get("TS_BASH_REWRITE") == "1" else (command, None)
+    rule_rewritten = reason is not None and new_command != command
+
+    # Bornage de la sortie (TS_BASH_BORNE=1) : la seule façon d'économiser sur une grosse sortie est d'agir AVANT
+    # l'exécution. Jamais de décision « allow » de plus que ce que les règles accordaient déjà (voir borne.py).
+    borne_cmd, borne_decision = None, None
+    try:
+        from token_savior.bash_rewriter.borne import decider
+        borne_cmd, borne_decision = decider(new_command if rule_rewritten else command, tool_input,
+                                            event.get("permission_mode"), event.get("cwd"))
+    except Exception as exc:
+        sys.stderr.write(f"[ts-bash-rewriter] borne: {exc}\n")
+    if borne_cmd is None and not rule_rewritten:
         _pass_through()
         return
 
-    payload = {
-        "continue": True,
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "allow",
-            "permissionDecisionReason": f"[token-savior:bash-rewriter] {reason}",
-            "updatedInput": {**tool_input, "command": new_command},
-        },
-    }
+    final = borne_cmd or new_command
+    raisons = [r for r in (reason if rule_rewritten else None, "sortie bornée" if borne_cmd else None) if r]
+    specific = {"hookEventName": "PreToolUse", "updatedInput": {**tool_input, "command": final}}
+    # une réécriture par règle garde son comportement d'origine (allow) ; le bornage seul ne décide rien de plus
+    if rule_rewritten or borne_decision == "allow":
+        specific["permissionDecision"] = "allow"
+        specific["permissionDecisionReason"] = "[token-savior:bash-rewriter] " + ", ".join(raisons)
+    payload = {"continue": True, "hookSpecificOutput": specific}
     _audit({
         "session_id": event.get("session_id"),
         "cwd": event.get("cwd"),
         "original": command,
-        "rewritten": new_command,
-        "reason": reason,
+        "rewritten": final,
+        "reason": ", ".join(raisons),
     })
     print(json.dumps(payload), flush=True)
 
