@@ -199,10 +199,8 @@ def test_ts_execute_in_tool_manifest():
     assert "ts_execute" in names
     spec = next(t for t in TOOLS if t.name == "ts_execute")
     schema = spec.inputSchema
-    # `script` reste obligatoire ; depuis l'alias `code` (06/10/2026) il l'est
-    # sous forme anyOf, une branche par nom accepte.
-    requis = schema.get("required") or [r for alt in schema.get("anyOf", [])
-                                        for r in alt.get("required", [])]
+    # `script` reste obligatoire, a la racine (pas d'anyOf : #120).
+    requis = schema.get("required") or []
     assert "script" in requis
 
 

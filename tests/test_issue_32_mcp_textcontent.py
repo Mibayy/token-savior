@@ -44,14 +44,16 @@ def _assert_mcp_compatible(result):
 class TestIssue32:
     def test_success_path_returns_real_textcontent(self, tmp_path):
         # Use a tool that doesn't require pre-registered state.
-        result = _run(call_tool("get_usage_stats", {}))
+        result = _run(call_tool("list_projects", {}))
         _assert_mcp_compatible(result)
 
     def test_error_path_returns_real_textcontent(self):
-        # Unknown tool -> dispatcher returns an error TextContent.
-        result = _run(call_tool("nonexistent_tool_xyz", {}))
-        _assert_mcp_compatible(result)
-        assert "unknown tool" in result[0].text.lower() or "error" in result[0].text.lower()
+        # Unknown tool -> ToolCallError, which the protocol layer turns into
+        # a CallToolResult with isError=True (#117) built from a real TextContent.
+        with pytest.raises(Exception, match="unknown tool") as info:
+            _run(call_tool("nonexistent_tool_xyz", {}))
+        assert type(info.value).__name__ == "ToolCallError"
+        CallToolResult(content=[McpTextContent(type="text", text=str(info.value))], isError=True)
 
     @pytest.mark.parametrize("tool_name", ["ts_search", "ts_extended"])
     def test_ts_meta_tools_return_real_textcontent(self, tool_name):

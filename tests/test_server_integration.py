@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import asyncio
 import os
 import time
@@ -178,9 +179,12 @@ class TestCacheRoundtrip:
 
 class TestUnknownTool:
     def test_unknown_tool_returns_error(self):
-        result = _run(call_tool("nonexistent_tool", {}))
-        text = _text(result)
-        assert "unknown tool" in text.lower() or "Error" in text
+        # Un outil inconnu est une erreur d'appel (isError: true au protocole),
+        # pas un resultat : voir tests/test_mcp_conformance.py (#117). Le nom de
+        # classe, pas la classe : d'autres tests rechargent le module serveur.
+        with pytest.raises(Exception, match="unknown tool") as info:
+            _run(call_tool("nonexistent_tool", {}))
+        assert type(info.value).__name__ == "ToolCallError"
 
 
 # ---------------------------------------------------------------------------
@@ -196,13 +200,13 @@ class TestPathTraversal:
 
             result = _run(
                 call_tool(
-                    "create_checkpoint",
-                    {"file_paths": ["../../../etc/passwd"], "label": "evil"},
+                    "checkpoint",
+                    {"op": "create", "file_paths": ["../../../etc/passwd"], "label": "evil"},
                 )
             )
             text = _text(result)
             # Should contain an error about unsafe path
-            assert "unsafe" in text.lower() or "error" in text.lower()
+            assert "unsafe" in text.lower() or "error" in text.lower(), text
         finally:
             _cleanup_slot(root)
 
