@@ -428,6 +428,27 @@ Opus 4.7. The CLI is there for the portability case.
 
 ---
 
+## Shared server (HTTP transport)
+
+By default token-savior speaks stdio, one process per client. To run **one
+server for many sessions** (different repos at once), opt into MCP Streamable
+HTTP:
+
+```bash
+token-savior --transport http --host 127.0.0.1 --port 8765
+# or: TOKEN_SAVIOR_TRANSPORT=http TOKEN_SAVIOR_HTTP_HOST=127.0.0.1 TOKEN_SAVIOR_HTTP_PORT=8765
+```
+
+Point clients at `http://127.0.0.1:8765/mcp`. Binds to loopback by default;
+set `TOKEN_SAVIOR_HTTP_TOKEN` to require `Authorization: Bearer <token>`
+(strongly advised before binding a non-loopback address).
+
+In this mode a call's project resolves as: explicit `project=` (that call only)
+> the session's own default (set by `switch_project` in that session only) >
+the server default. One session never changes another's project, and `project=`
+does not become a default. stdio behaviour is unchanged. Needs the MCP Python
+SDK 1.x (the pinned range); calls are still serialized by one lock.
+
 ## Environment variables
 
 All optional. Values shown as `=1` also accept nothing else — set exactly `1`;

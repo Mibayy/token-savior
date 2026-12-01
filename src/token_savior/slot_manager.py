@@ -5,6 +5,7 @@ Extracted from server.py to reduce its size and isolate slot lifecycle logic.
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import fnmatch
 import hashlib
@@ -204,13 +205,68 @@ def _persist_registered_root(root: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+# Session scoping for the shared (HTTP) server. ``None`` (the stdio default)
+# keeps the historical behaviour: ``active_root`` is one value per process.
+# When a transport sets a session id for the current call (a contextvar, so it
+# follows ``asyncio.to_thread``), ``active_root`` reads and writes go to that
+# session's own entry instead, falling back to the server default when the
+# session has not chosen a project. No session can move another's project.
+_SESSION_ID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "token_savior_session_id", default=None
+)
+# Upper bound on remembered per-session defaults (oldest dropped first), so a
+# long-lived shared process does not grow with every client that ever connected.
+_MAX_SESSION_ROOTS = 1024
+
+
+def current_session_id() -> str | None:
+    return _SESSION_ID.get()
+
+
+def set_session_id(session_id: str | None) -> contextvars.Token:
+    return _SESSION_ID.set(session_id)
+
+
+def reset_session_id(token: contextvars.Token) -> None:
+    _SESSION_ID.reset(token)
+
+
 class SlotManager:
     """Manages project slots: lazy loading, caching, incremental updates."""
 
     def __init__(self, cache_version: int):
         self.projects: dict[str, _ProjectSlot] = {}
-        self.active_root: str = ""
+        self._server_active_root: str = ""
+        self._session_roots: dict[str, str] = {}
         self._cache_version = cache_version
+
+    @property
+    def active_root(self) -> str:
+        """Default project for hint-less calls.
+
+        Per-session when a session id is bound to the current call, else the
+        process-wide server default (stdio behaviour, unchanged).
+        """
+        sid = _SESSION_ID.get()
+        if sid is not None:
+            root = self._session_roots.get(sid)
+            if root:
+                return root
+        return self._server_active_root
+
+    @active_root.setter
+    def active_root(self, root: str) -> None:
+        sid = _SESSION_ID.get()
+        if sid is None:
+            self._server_active_root = root
+            return
+        self._session_roots.pop(sid, None)  # re-insert = most recent
+        self._session_roots[sid] = root
+        while len(self._session_roots) > _MAX_SESSION_ROOTS:
+            self._session_roots.pop(next(iter(self._session_roots)))
+
+    def forget_session(self, session_id: str) -> None:
+        self._session_roots.pop(session_id, None)
 
     # -- helpers ----------------------------------------------------------
 
@@ -416,6 +472,9 @@ class SlotManager:
         except Exception:
             gel = os.environ.get("TS_STICKY_ACTIVE", "0").lower() in ("1", "true", "on")
         if gel:
+            return
+        if _SESSION_ID.get() is not None:
+            # Shared server: an explicit per-call hint never moves any default.
             return
         self.active_root = root
 

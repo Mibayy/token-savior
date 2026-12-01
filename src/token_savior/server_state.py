@@ -300,6 +300,11 @@ def noter_racine_active(root: str) -> bool:
     arguments route each call on their own, without the shared default.
     """
     _racines_actives_vues.add(root)
+    from token_savior.slot_manager import current_session_id
+    if current_session_id() is not None:
+        # Shared server: this session's own default only (see SlotManager.active_root).
+        _slot_mgr.active_root = root
+        return False
     if _STICKY_ACTIVE:
         return True
     _slot_mgr.active_root = root
