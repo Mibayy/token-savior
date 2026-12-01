@@ -217,10 +217,10 @@ def live(two_projects, monkeypatch):
 
 async def _open(stack, url):
     from mcp import ClientSession
-    try:  # SDK 1.x
-        from mcp.client.streamable_http import streamablehttp_client as client
-    except ImportError:  # SDK 2.x
+    try:
         from mcp.client.streamable_http import streamable_http_client as client
+    except ImportError:  # older SDK 1.x
+        from mcp.client.streamable_http import streamablehttp_client as client
 
     r, w, *_ = await stack.enter_async_context(client(url))
     cs = await stack.enter_async_context(ClientSession(r, w))
