@@ -174,9 +174,12 @@ class _Live:
         from token_savior.http_transport import build_app
         from mcp.server import Server
 
-        self.server = Server("ts-test")
-        self.server.list_tools()(srv.list_tools)
-        self.server.call_tool()(srv.call_tool)
+        if srv._sdk_mcp_majeur() >= 2:
+            self.server = srv._serveur_sdk2()
+        else:
+            self.server = Server("ts-test")
+            self.server.list_tools()(srv.list_tools)
+            self.server.call_tool()(srv.call_tool)
         server_state._server_singleton = self.server  # request_context lookup
         self.port = _free_port()
         app = build_app(self.server, token, "127.0.0.1")
@@ -214,9 +217,12 @@ def live(two_projects, monkeypatch):
 
 async def _open(stack, url):
     from mcp import ClientSession
-    from mcp.client.streamable_http import streamablehttp_client
+    try:  # SDK 1.x
+        from mcp.client.streamable_http import streamablehttp_client as client
+    except ImportError:  # SDK 2.x
+        from mcp.client.streamable_http import streamable_http_client as client
 
-    r, w, _ = await stack.enter_async_context(streamablehttp_client(url))
+    r, w, *_ = await stack.enter_async_context(client(url))
     cs = await stack.enter_async_context(ClientSession(r, w))
     await cs.initialize()
     return cs

@@ -446,8 +446,8 @@ set `TOKEN_SAVIOR_HTTP_TOKEN` to require `Authorization: Bearer <token>`
 In this mode a call's project resolves as: explicit `project=` (that call only)
 > the session's own default (set by `switch_project` in that session only) >
 the server default. One session never changes another's project, and `project=`
-does not become a default. stdio behaviour is unchanged. Needs the MCP Python
-SDK 1.x (the pinned range); calls are still serialized by one lock.
+does not become a default. stdio behaviour is unchanged. Works with the MCP Python
+SDK 1.x and 2.x; calls are still serialized by one lock.
 
 ## Environment variables
 

@@ -1490,13 +1490,8 @@ def _run_sync_tool(name: str, arguments: dict[str, Any], record_symbol) -> objec
 _SESSION_SCOPED = False
 
 
-def _session_key() -> str | None:
-    """Stable id of the MCP session serving the current request (SDK 1.x)."""
-    try:
-        from .server_state import get_server
-        session = getattr(get_server().request_context, "session", None)
-    except Exception:
-        return None
+def _cle_objet_session(session: Any) -> str | None:
+    """Stable id attached to an MCP session object (both SDK generations)."""
     if session is None:
         return None
     key = getattr(session, "_ts_session_key", None)
@@ -1510,11 +1505,40 @@ def _session_key() -> str | None:
     return key
 
 
-async def call_tool(name: str, arguments: dict[str, Any]) -> list:
+def _session_key() -> str | None:
+    """Stable id of the MCP session serving the current request (SDK 1.x)."""
+    try:
+        from .server_state import get_server
+        session = getattr(get_server().request_context, "session", None)
+    except Exception:
+        return None
+    return _cle_objet_session(session)
+
+
+def _session_key_sdk2(ctx: Any) -> str | None:
+    """Same id for SDK 2.x, whose handlers receive the request context.
+
+    The transport's session id wins when there is one (it survives a client
+    reconnecting on the same session); otherwise the session object's own key.
+    """
+    sid = getattr(ctx, "session_id", None)
+    if not sid:
+        headers = getattr(getattr(ctx, "request", None), "headers", None)
+        if headers is not None:
+            try:
+                sid = headers.get("mcp-session-id")
+            except Exception:
+                sid = None
+    if sid:
+        return str(sid)
+    return _cle_objet_session(getattr(ctx, "session", None))
+
+
+async def call_tool(name: str, arguments: dict[str, Any], session_key: str | None = None) -> list:
     """Entry point; binds the MCP session to this call when running shared."""
     if not _SESSION_SCOPED:
         return await _call_tool_impl(name, arguments)
-    token = set_session_id(_session_key() or "anonymous")
+    token = set_session_id(session_key or _session_key() or "anonymous")
     try:
         return await _call_tool_impl(name, arguments)
     finally:
@@ -1679,7 +1703,8 @@ def _serveur_sdk2():
 
     async def on_call_tool(ctx, params):
         try:
-            contenu = await call_tool(params.name, dict(params.arguments or {}))
+            cle = _session_key_sdk2(ctx) if _SESSION_SCOPED else None
+            contenu = await call_tool(params.name, dict(params.arguments or {}), cle)
         except ToolCallError as exc:
             return t.CallToolResult(content=[t.TextContent(type="text", text=str(exc))],
                                     is_error=True)
@@ -1722,8 +1747,6 @@ def _serveur_sdk2():
 async def main(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765):
     global _SESSION_SCOPED
     if transport == "http":
-        if _sdk_mcp_majeur() >= 2:
-            raise SystemExit("token-savior: --transport http needs the MCP SDK 1.x (installed: 2.x).")
         _SESSION_SCOPED = True
     # Aucun projet configure ? On en cherche, plutot que de demarrer aveugle.
     # Ici et pas a l'import : `_register_roots` tourne au niveau module, donc
