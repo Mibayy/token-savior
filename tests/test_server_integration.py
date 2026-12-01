@@ -179,9 +179,12 @@ class TestCacheRoundtrip:
 
 class TestUnknownTool:
     def test_unknown_tool_returns_error(self):
-        result = _run(call_tool("nonexistent_tool", {}))
-        text = _text(result)
-        assert "unknown tool" in text.lower() or "Error" in text
+        # Un outil inconnu est une erreur d'appel (isError: true au protocole),
+        # pas un resultat : voir tests/test_mcp_conformance.py (#117). Le nom de
+        # classe, pas la classe : d'autres tests rechargent le module serveur.
+        with pytest.raises(Exception, match="unknown tool") as info:
+            _run(call_tool("nonexistent_tool", {}))
+        assert type(info.value).__name__ == "ToolCallError"
 
 
 # ---------------------------------------------------------------------------

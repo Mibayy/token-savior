@@ -270,6 +270,11 @@ class ToolCallError(Exception):
     """
 
 
+def _est_outil_connu(name: str) -> bool:
+    return (name in TOOL_SCHEMAS or name in _META_HANDLERS or name in _MEMORY_HANDLERS
+            or name in _SLOT_HANDLERS or name in ("ts_execute", "ts_search", "ts_extended"))
+
+
 def _valider_arguments(name: str, arguments: dict) -> dict:
     """Traduit les alias puis valide contre le schema annonce.
 
@@ -1109,6 +1114,9 @@ def _dispatch_tool(name: str, arguments: dict[str, Any], record_symbol: str) -> 
     # alias que si le canonique est absent), le second etait un doublon.
     arguments = _normalize_arguments(name, arguments)
 
+    if not _est_outil_connu(name):
+        raise ToolCallError(f"Error: unknown tool '{name}'")
+
     try:
         meta_handler = _META_HANDLERS.get(name)
         if meta_handler is not None:
@@ -1198,7 +1206,7 @@ def _dispatch_tool(name: str, arguments: dict[str, Any], record_symbol: str) -> 
             raise
         return [TextContent(type="text", text=message)]
 
-    return [TextContent(type="text", text=f"Error: unknown tool '{name}'")]
+    raise ToolCallError(f"Error: unknown tool '{name}'")
 
 
 def _local_embed_model_cold() -> bool:
@@ -1490,6 +1498,8 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list:
     except Exception:
         pass
 
+    if not _est_outil_connu(name):
+        raise ToolCallError(f"Error: unknown tool '{name}'")
     arguments = _valider_arguments(name, arguments)
 
     record_symbol = _track_call(name, arguments)

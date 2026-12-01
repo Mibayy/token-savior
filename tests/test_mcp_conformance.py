@@ -1,4 +1,4 @@
-"""Conformite MCP : schemas d'outils (#120).
+"""Conformite MCP : schemas d'outils (#120) et erreurs d'appel (#117).
 
 Les deux se verifient au niveau protocole (stdio), pas par appel de fonction :
 c'est ce que voit le client.
@@ -57,8 +57,9 @@ def test_list_tools_n_annonce_aucun_combinateur_a_la_racine() -> None:
     outils = asyncio.run(list_tools())
     assert outils
     for outil in outils:
+        schema = getattr(outil, "inputSchema", None) or outil.input_schema  # SDK 1.x / 2.x
         for cle in _COMBINATEURS:
-            assert cle not in outil.inputSchema, f"{outil.name}: {cle}"
+            assert cle not in schema, f"{outil.name}: {cle}"
 
 
 def test_les_alias_restent_declares_et_le_canonique_obligatoire() -> None:
@@ -167,3 +168,50 @@ def test_tools_list_sans_combinateur_a_la_racine_via_protocole(client) -> None:
     for o in outils:
         for cle in _COMBINATEURS:
             assert cle not in o["inputSchema"], f"{o['name']}: {cle}"
+
+
+# --------------------------------------------------------------------------
+# #117 : un outil inconnu est une erreur (isError: true), MCP 2025-11-25
+# --------------------------------------------------------------------------
+
+def test_outil_inconnu_est_une_erreur_au_protocole(client) -> None:
+    r = client.rpc("tools/call", {"name": "__mcp_spec_test_nonexistent_tool__", "arguments": {}})
+    resultat = r.get("result")
+    if resultat is None:  # une erreur JSON-RPC est aussi conforme
+        assert "error" in r
+        return
+    assert resultat["isError"] is True
+    assert "unknown tool" in resultat["content"][0]["text"]
+
+
+def test_outil_inconnu_leve_avant_toute_resolution_de_projet() -> None:
+    """Sans projet enregistre, l'erreur doit rester « unknown tool », pas un
+    message de projet absent rendu comme un resultat."""
+    from token_savior.server import ToolCallError, call_tool
+
+    with pytest.raises(ToolCallError, match="unknown tool 'zz_n_existe_pas'"):
+        asyncio.run(call_tool("zz_n_existe_pas", {}))
+
+
+def test_outil_inconnu_via_ts_extended_est_une_erreur() -> None:
+    from token_savior.server import ToolCallError, _dispatch_tool
+
+    with pytest.raises(ToolCallError, match="unknown tool"):
+        _dispatch_tool("zz_n_existe_pas", {}, "")
+
+
+@pytest.mark.skipif(
+    __import__("token_savior.server", fromlist=["x"])._sdk_mcp_majeur() < 2,
+    reason="SDK MCP 1.x : l'enveloppe est faite par le decorateur du SDK",
+)
+def test_chemin_sdk2_marque_l_outil_inconnu_en_erreur() -> None:
+    from mcp import Client
+
+    from token_savior.server import _serveur_sdk2
+
+    async def scenario():
+        async with Client(_serveur_sdk2(), mode="legacy") as c:
+            return await c.call_tool("zz_n_existe_pas", {})
+
+    r = asyncio.run(scenario())
+    assert r.is_error is True
