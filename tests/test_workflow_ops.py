@@ -125,7 +125,9 @@ class TestApplySymbolChangeAndValidate:
     def test_runs_filtered_gradle_validation_for_java_projects(self, tmp_path):
         indexer = _build_java_project(tmp_path)
 
-        with patch("token_savior.impacted_tests.subprocess.run") as mock_run:
+        # gradle need not be installed: only the mocked subprocess runs
+        with patch("token_savior.proc.shutil.which", return_value="/usr/bin/gradle"), \
+                patch("token_savior.impacted_tests.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(
                 returncode=0,
                 stdout="BUILD SUCCESSFUL\n",

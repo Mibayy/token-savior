@@ -32,6 +32,7 @@ import re
 import subprocess
 import sys
 from typing import Any
+from token_savior.proc import resolve_command
 
 DEFAULT_MODEL = "haiku"
 MAX_OBS_PER_TURN = 3
@@ -186,7 +187,7 @@ def _call_claude(prompt: str, model: str) -> str | None:
     """Run ``claude -p`` on the cheap model; return raw text or None."""
     try:
         proc = subprocess.run(
-            ["claude", "-p", prompt, "--model", model],
+            resolve_command(["claude", "-p", prompt, "--model", model]),
             capture_output=True,
             text=True,
             timeout=CALL_TIMEOUT_SEC,

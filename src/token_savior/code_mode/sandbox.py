@@ -24,6 +24,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from token_savior.proc import resolve_command
 
 _WORKER_PATH = Path(__file__).parent / "worker.mjs"
 _NODE_BIN = os.environ.get("TS_CODE_MODE_NODE", "node")
@@ -129,7 +130,7 @@ class _Worker:
         # self.proc. Le transport orphelin se plaignait plus tard au GC.
         self._neutraliser_transport(self.proc)
         self.proc = await asyncio.create_subprocess_exec(
-            _NODE_BIN,
+            *resolve_command([_NODE_BIN]),
             str(_WORKER_PATH),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,

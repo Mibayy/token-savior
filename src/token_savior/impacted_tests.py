@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 from token_savior.models import ProjectIndex
 from token_savior.output_helpers import truncate_output
 from token_savior.project_actions import discover_project_actions, summarize_command_output
+from token_savior.proc import resolve_command
 
 
 def find_impacted_test_files(
@@ -169,7 +170,7 @@ def run_impacted_tests(
     try:
         start = time.perf_counter()
         result = subprocess.run(
-            command,
+            resolve_command(command),
             cwd=index.root_path,
             capture_output=True,
             check=False,

@@ -41,6 +41,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from token_savior.proc import resolve_command
 
 # ---------- paths ----------
 _HERE = Path(__file__).resolve().parent
@@ -180,7 +181,7 @@ def _daemon_start() -> str:
     # The child inherits the fd, so the parent can drop its handle immediately.
     with open(log, "ab") as logf:
         proc = subprocess.Popen(
-            cmd,
+            resolve_command(cmd),
             stdout=logf,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,

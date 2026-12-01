@@ -24,6 +24,7 @@ from token_savior import memory_db
 from token_savior import server_state as state
 from token_savior._compat import TextContent, types
 from token_savior.server_runtime import _resolve_project_root
+from token_savior.proc import resolve_command
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -352,7 +353,7 @@ def _mh_memory_export_md(args: dict[str, Any]) -> str:
     script = "/root/token-savior/scripts/export_markdown.py"
     try:
         proc = subprocess.run(
-            ["/root/.local/token-savior-venv/bin/python3", script, "--output-dir", out_dir],
+            resolve_command(["/root/.local/token-savior-venv/bin/python3", script, "--output-dir", out_dir]),
             capture_output=True, check=False, stdin=subprocess.DEVNULL, text=True, timeout=60,
         )
         out = (proc.stdout or "").strip()
