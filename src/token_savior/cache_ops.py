@@ -72,8 +72,21 @@ class CacheManager:
             payload = {"version": self.cache_version, "index": self.index_to_dict(index)}
             if self.config_key:
                 payload["config_key"] = self.config_key
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, separators=(",", ":"))
+            # Atomic: write a sibling temp file, then rename over the target,
+            # so a concurrent reader or a crash never sees a half-written cache.
+            tmp = f"{path}.{os.getpid()}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, separators=(",", ":"))
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
             print(f"[token-savior] Cache saved -> {path}", file=sys.stderr)
         except Exception as exc:
             print(f"[token-savior] Cache save failed: {exc}", file=sys.stderr)
