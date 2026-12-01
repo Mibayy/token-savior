@@ -1578,6 +1578,41 @@ def _sdk_mcp_majeur() -> int:
         return 1
 
 
+def _version_du_paquet() -> str:
+    """Version du paquet, annoncee dans `serverInfo` (`server/discover`, `_meta`).
+
+    Le SDK 2.x rend `version=""` par defaut : un serveur qui ne dit pas qui il
+    est echoue le controle « results identify the server in _meta » (#118).
+    """
+    try:
+        from token_savior import __version__  # pyproject d'abord (voir __init__)
+        return str(__version__)
+    except Exception:
+        return ""
+
+
+# Indices de fraicheur 2026-07-28 (`ttlMs` / `cacheScope`). Sans eux chaque
+# resultat cacheable rend `ttlMs: 0`, c'est-a-dire « perime tout de suite »,
+# ce qui n'est pas un indice exploitable (#118). Le catalogue d'outils, les
+# prompts et l'annonce du serveur ne changent pas pendant la vie du processus ;
+# stdio n'a qu'un seul contexte d'autorisation, donc `public` est exact.
+# `resources/*` reste a 0 : les observations de memoire changent en cours de session.
+_TTL_ANNONCE_MS = 300_000
+_TTL_CATALOGUE_MS = 60_000
+
+
+def _cache_hints_sdk2() -> dict:
+    try:
+        from mcp.server.caching import CacheHint
+    except Exception:
+        return {}
+    return {
+        "server/discover": CacheHint(ttl_ms=_TTL_ANNONCE_MS, scope="public"),
+        "tools/list": CacheHint(ttl_ms=_TTL_CATALOGUE_MS, scope="public"),
+        "prompts/list": CacheHint(ttl_ms=_TTL_ANNONCE_MS, scope="public"),
+    }
+
+
 def _serveur_sdk2():
     """Serveur pour le SDK MCP 2.x, qui parle le protocole 2026-07-28.
 
@@ -1633,7 +1668,11 @@ def _serveur_sdk2():
     # jamais casser le demarrage sur une version qui ne les connait pas.
     accepte = inspect.signature(Server.__init__).parameters
     extras: dict[str, Any] = {"on_list_prompts": on_list_prompts, "on_get_prompt": on_get_prompt,
-                              "instructions": discipline.instructions()}
+                              "instructions": discipline.instructions(),
+                              "version": _version_du_paquet()}
+    cache_hints = _cache_hints_sdk2()
+    if cache_hints:
+        extras["cache_hints"] = cache_hints
     rappels.update({k: v for k, v in extras.items() if k in accepte and v is not None})
     return Server("token-savior-recall", **rappels)
 async def main():

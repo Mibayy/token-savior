@@ -215,3 +215,112 @@ def test_chemin_sdk2_marque_l_outil_inconnu_en_erreur() -> None:
 
     r = asyncio.run(scenario())
     assert r.is_error is True
+
+
+# --------------------------------------------------------------------------
+# #118 : ce que NOTRE couche protocole peut servir du protocole 2026-07-28
+#
+# `server/discover`, l'enveloppe `_meta`, `resultType`, `subscriptions/listen`
+# et le refus des versions inconnues sont implementes par le SDK MCP 2.x, pas
+# par ce depot (voir tests/test_sdk_mcp_2.py). Sous le SDK 1.x epingle dans
+# uv.lock, aucune de ces methodes n'existe : ces tests sont ignores.
+# --------------------------------------------------------------------------
+
+def _sdk2() -> bool:
+    from token_savior.server import _sdk_mcp_majeur
+    return _sdk_mcp_majeur() >= 2
+
+
+_V = "io.modelcontextprotocol/protocolVersion"
+_CAPS = "io.modelcontextprotocol/clientCapabilities"
+
+
+def _requete_2026(client_stdio, methode: str, params: dict | None = None) -> dict:
+    p = dict(params or {})
+    p["_meta"] = {_V: "2026-07-28", _CAPS: {}}
+    return client_stdio.rpc(methode, p)
+
+
+@pytest.fixture(scope="module")
+def client_2026(tmp_path_factory):
+    """Serveur lance SANS poignee de main : 2026-07-28 est sans session."""
+    racine = tmp_path_factory.mktemp("conf2026")
+    (racine / "m.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+    env = dict(os.environ, WORKSPACE_ROOTS=str(racine), TOKEN_SAVIOR_PROFILE="full",
+               TOKEN_SAVIOR_NO_WARMUP="1")
+    env.pop("TOKEN_SAVIOR_AUTODISCOVER", None)
+    c = _Stdio.__new__(_Stdio)
+    c.p = subprocess.Popen([sys.executable, "-m", "token_savior.server"],
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True, env=env, bufsize=1,
+                           cwd=str(racine))
+    c.i = 0
+    yield c
+    c.stop()
+
+
+@pytest.mark.skipif(not _sdk2(), reason="server/discover exige le SDK MCP 2.x")
+def test_discover_repond_sans_poignee_de_main(client_2026) -> None:
+    r = _requete_2026(client_2026, "server/discover")
+    assert "error" not in r, r
+    res = r["result"]
+    assert res["resultType"] == "complete"
+    assert "2026-07-28" in res["supportedVersions"]
+    assert "tools" in res["capabilities"]
+
+
+@pytest.mark.skipif(not _sdk2(), reason="server/discover exige le SDK MCP 2.x")
+def test_discover_identifie_le_serveur_avec_sa_version(client_2026) -> None:
+    from token_savior import __version__
+
+    res = _requete_2026(client_2026, "server/discover")["result"]
+    info = res["_meta"]["io.modelcontextprotocol/serverInfo"]
+    assert info["name"] == "token-savior-recall"
+    assert info["version"] == __version__ != ""
+
+
+@pytest.mark.skipif(not _sdk2(), reason="server/discover exige le SDK MCP 2.x")
+def test_discover_porte_des_indices_de_cache_utilisables(client_2026) -> None:
+    res = _requete_2026(client_2026, "server/discover")["result"]
+    assert res["ttlMs"] > 0
+    assert res["cacheScope"] in ("public", "private")
+    # stable d'un appel a l'autre dans sa propre duree de vie
+    again = _requete_2026(client_2026, "server/discover")["result"]
+    assert again["supportedVersions"] == res["supportedVersions"]
+    assert again["capabilities"] == res["capabilities"]
+
+
+@pytest.mark.skipif(not _sdk2(), reason="2026-07-28 exige le SDK MCP 2.x")
+def test_tools_list_2026_porte_resulttype_et_cache(client_2026) -> None:
+    res = _requete_2026(client_2026, "tools/list")["result"]
+    assert res["resultType"] == "complete"
+    assert res["ttlMs"] > 0 and res["tools"]
+    for outil in res["tools"]:
+        for cle in _COMBINATEURS:
+            assert cle not in outil["inputSchema"], outil["name"]
+
+
+@pytest.mark.skipif(not _sdk2(), reason="2026-07-28 exige le SDK MCP 2.x")
+def test_outil_inconnu_2026_est_une_erreur_et_identifie_le_serveur(client_2026) -> None:
+    r = _requete_2026(client_2026, "tools/call",
+                      {"name": "__mcp_spec_test_nonexistent_tool__", "arguments": {}})
+    res = r["result"]
+    assert res["isError"] is True
+    assert res["resultType"] == "complete"
+    assert res["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "token-savior-recall"
+
+
+@pytest.mark.skipif(not _sdk2(), reason="2026-07-28 exige le SDK MCP 2.x")
+def test_une_version_inconnue_est_refusee_avec_la_liste_supportee(client_2026) -> None:
+    r = client_2026.rpc("tools/list", {"_meta": {_V: "1999-01-01", _CAPS: {}}})
+    assert r["error"]["code"] == -32022
+    assert "2026-07-28" in r["error"]["data"]["supported"]
+
+
+def test_sous_sdk_1x_le_protocole_2026_n_est_pas_annonce() -> None:
+    """Honnetete : sous mcp 1.x on ne pretend pas servir 2026-07-28."""
+    if _sdk2():
+        pytest.skip("SDK 2.x")
+    from mcp.shared.version import SUPPORTED_PROTOCOL_VERSIONS
+
+    assert "2026-07-28" not in SUPPORTED_PROTOCOL_VERSIONS
