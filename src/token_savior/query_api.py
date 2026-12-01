@@ -513,6 +513,13 @@ def _symbole_englobant(portees: list[tuple[int, int, str]], ligne: int) -> str |
     return None
 
 
+def _with_elision_marker(text: str, name: str, level: int) -> str:
+    """Say explicitly that an abbreviated level omits the body (#121)."""
+    if text.startswith("Error:") or text.endswith("not found"):
+        return text
+    return f"[body elided: L{level} abbreviation; level=0 for source]\n{text}"
+
+
 def _format_l2(sym: FunctionInfo | ClassInfo, body: str) -> str:
     """Semantic summary: raises, side effects, return hints, first doc line."""
     if isinstance(sym, ClassInfo):
@@ -1276,7 +1283,10 @@ class ProjectQueryEngine:
     ) -> str:
         """Source of a function at the requested abstraction level (0-3)."""
         if level and level > 0:
-            return self.get_symbol_abstract(name, level=level, file_path=file_path)
+            return _with_elision_marker(
+                self.get_symbol_abstract(name, level=level, file_path=file_path),
+                name, level,
+            )
         body = self._get_symbol_source(name, "function", file_path, max_lines)
         if body.startswith("Error:"):
             return body
@@ -1302,7 +1312,10 @@ class ProjectQueryEngine:
         ``max_lines`` or ``force_full`` flag elsewhere to override.
         """
         if level and level > 0:
-            return self.get_symbol_abstract(name, level=level, file_path=file_path)
+            return _with_elision_marker(
+                self.get_symbol_abstract(name, level=level, file_path=file_path),
+                name, level,
+            )
         source = self._get_symbol_source(name, "class", file_path, max_lines)
         if (
             max_lines == 0

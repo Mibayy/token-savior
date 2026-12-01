@@ -10,7 +10,9 @@ import fnmatch
 import hashlib
 import os
 import sys
+import threading
 import time
+import weakref
 from typing import TYPE_CHECKING
 
 from token_savior import telemetry
@@ -204,6 +206,29 @@ def _persist_registered_root(root: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+_LIVE_MANAGERS: "weakref.WeakSet[SlotManager]" = weakref.WeakSet()
+_EXIT_HOOK_LOCK = threading.Lock()
+_exit_hook_registered = False
+
+
+def _flush_all_managers() -> None:
+    for mgr in list(_LIVE_MANAGERS):
+        try:
+            mgr.flush_cache(force=True)
+        except Exception as exc:  # never raise at interpreter exit
+            print(f"[token-savior] Cache flush at exit failed: {exc}", file=sys.stderr)
+
+
+def _register_exit_flush() -> None:
+    global _exit_hook_registered
+    with _EXIT_HOOK_LOCK:
+        if not _exit_hook_registered:
+            import atexit
+
+            atexit.register(_flush_all_managers)
+            _exit_hook_registered = True
+
+
 class SlotManager:
     """Manages project slots: lazy loading, caching, incremental updates."""
 
@@ -211,6 +236,11 @@ class SlotManager:
         self.projects: dict[str, _ProjectSlot] = {}
         self.active_root: str = ""
         self._cache_version = cache_version
+        self._cache_fp: dict[str, str] = {}
+        self._cache_pending: dict[str, ProjectIndex] = {}
+        self._cache_last_write: dict[str, float] = {}
+        _LIVE_MANAGERS.add(self)
+        _register_exit_flush()
 
     # -- helpers ----------------------------------------------------------
 
@@ -248,9 +278,76 @@ class SlotManager:
             root, include_patterns=include_patterns, exclude_patterns=exclude_patterns
         )
 
-    def _save_cache(self, index: ProjectIndex) -> None:
-        """Persist the project index to JSON cache."""
+    # -- cache persistence (#122) -----------------------------------------
+    #
+    # Rewriting the whole cache (14 MB on a 1500-file repo) on every call cost
+    # ~8 s. Persistence is now: (1) skipped when the index did not change
+    # since the last read/write of the cache, (2) deferred and coalesced, at
+    # most one write per TOKEN_SAVIOR_CACHE_FLUSH_INTERVAL seconds (default
+    # 30), flushed at the next call after the interval and at process exit,
+    # (3) atomic (see CacheManager.save). TOKEN_SAVIOR_CACHE_NO_PERSIST=1
+    # disables writes entirely. A full build always writes immediately.
+
+    @staticmethod
+    def _cache_flush_interval() -> float:
+        try:
+            return max(0.0, float(os.environ.get("TOKEN_SAVIOR_CACHE_FLUSH_INTERVAL", "30")))
+        except ValueError:
+            return 30.0
+
+    @staticmethod
+    def _index_fingerprint(index: ProjectIndex) -> str:
+        """Cheap digest (O(files)) of what the cache would contain."""
+        h = hashlib.sha1()
+        h.update(repr((index.last_indexed_git_ref, index.total_files, index.total_lines,
+                       index.total_functions, index.total_classes)).encode())
+        for path in sorted(index.files):
+            h.update(f"{path}\0{index.file_mtimes.get(path)}\0".encode())
+        for key in sorted(index.symbol_hashes):
+            h.update(f"{key}={index.symbol_hashes[key]}\0".encode())
+        return h.hexdigest()
+
+    def _note_cache_clean(self, index: ProjectIndex) -> None:
+        """Record that the on-disk cache already matches `index`."""
+        self._cache_fp[index.root_path] = self._index_fingerprint(index)
+        self._cache_pending.pop(index.root_path, None)
+        self._cache_last_write.setdefault(index.root_path, time.monotonic())
+
+    def _write_cache_now(self, index: ProjectIndex, fp: str) -> None:
         self._cache_mgr(index.root_path).save(index)
+        self._cache_fp[index.root_path] = fp
+        self._cache_pending.pop(index.root_path, None)
+        self._cache_last_write[index.root_path] = time.monotonic()
+
+    def _save_cache(self, index: ProjectIndex, *, force: bool = False) -> None:
+        """Persist the project index, only if changed, coalescing writes."""
+        if os.environ.get("TOKEN_SAVIOR_CACHE_NO_PERSIST", "") in ("1", "true", "yes"):
+            return
+        root = index.root_path
+        fp = self._index_fingerprint(index)
+        if fp == self._cache_fp.get(root):
+            self._cache_pending.pop(root, None)
+            return
+        last = self._cache_last_write.setdefault(root, time.monotonic())
+        if force or time.monotonic() - last >= self._cache_flush_interval():
+            self._write_cache_now(index, fp)
+        else:
+            self._cache_pending[root] = index
+
+    def flush_cache(self, *, force: bool = False) -> int:
+        """Write deferred caches that are due (all of them with force). Returns writes."""
+        written = 0
+        for root, index in list(self._cache_pending.items()):
+            last = self._cache_last_write.get(root, 0.0)
+            if not force and time.monotonic() - last < self._cache_flush_interval():
+                continue
+            fp = self._index_fingerprint(index)
+            if fp == self._cache_fp.get(root):
+                self._cache_pending.pop(root, None)
+                continue
+            self._write_cache_now(index, fp)
+            written += 1
+        return written
 
     # -- public API -------------------------------------------------------
 
@@ -288,6 +385,7 @@ class SlotManager:
                     )
                 slot.query_fns = create_project_query_functions(cached_index)
                 slot.cache_gen += 1
+                self._note_cache_clean(cached_index)
                 return
 
             changeset = get_changed_files(root, cached_index.last_indexed_git_ref)
@@ -308,6 +406,7 @@ class SlotManager:
                     )
                 slot.query_fns = create_project_query_functions(cached_index)
                 slot.cache_gen += 1
+                self._note_cache_clean(cached_index)
                 return
 
             print(
@@ -354,7 +453,7 @@ class SlotManager:
             slot.is_git = is_git_repo(root)
         if slot.is_git:
             index.last_indexed_git_ref = get_head_commit(root)
-            self._save_cache(index)
+            self._save_cache(index, force=True)
 
         print(
             f"[token-savior] Indexed {index.total_files} files, "
@@ -590,6 +689,7 @@ class SlotManager:
         if slot.indexer is None or slot.indexer._project_index is None:
             return
 
+        self.flush_cache()  # deferred writes that came due (#122)
         self._ensure_watcher(slot)
 
         idx = slot.indexer._project_index

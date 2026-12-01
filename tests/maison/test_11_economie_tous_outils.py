@@ -196,6 +196,9 @@ def test_le_niveau_abrege_coute_toujours_moins_que_le_complet(appeler) -> None:
         abrege = appeler(
             "get_function_source", name=symbole, level=2, force_full=True,
         )
+        # fixed one-line elision marker (#121) is not part of the abbreviation
+        if abrege.startswith("[body elided"):
+            abrege = abrege.split("\n", 1)[1]
         assert len(abrege) <= len(complet), (
             f"{symbole} : niveau 2 rend {len(abrege)} caracteres contre "
             f"{len(complet)} pour le niveau 0"

@@ -698,7 +698,7 @@ class TestProjectQueryFunctions:
 
         src = funcs["get_class_source"]("SampleNode", level=2)
 
-        assert src.startswith("[L2] class SampleNode")
+        assert "[L2] class SampleNode" in src  # after the #121 elision marker
         assert "methods: 1" in src
 
     def test_get_class_source_not_found(self):
