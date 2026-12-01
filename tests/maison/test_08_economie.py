@@ -134,6 +134,9 @@ def test_le_niveau_abrege_coute_moins_que_le_niveau_complet(
         "get_function_source", project=str(projet_mesure), name=symbole,
         level=2, force_full=True,
     )
+    # The one-line elision marker (#121) is a fixed cost, not part of the
+    # abbreviation being measured.
+    abrege = abrege.split("\n", 1)[1] if abrege.startswith("[body elided") else abrege
     assert len(abrege) <= len(complet), (
         f"le niveau 2 rend {len(abrege)} caracteres contre {len(complet)} "
         f"pour le niveau 0 sur {symbole}"

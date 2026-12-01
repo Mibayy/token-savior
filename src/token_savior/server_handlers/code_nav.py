@@ -350,8 +350,8 @@ def _require_name(args: dict[str, Any], tool: str, *, batch: bool = False) -> st
 def _niveau_de_source(args: dict[str, Any]) -> tuple[int, str | None]:
     """Niveau de détail rendu par get_function_source / get_class_source.
 
-    Le code complet (niveau 0) par défaut. Le choix automatique par Thompson
-    sampling ne joue plus que si `TS_LEVEL_BANDIT=1`.
+    Le code complet (niveau 0) par défaut, de façon déterministe : le bandit
+    de Thompson n'est plus consulté pour la source (#121).
 
     Mesuré le 07/10/2026 : l'apprentissage notait « succès » toute réponse non
     vide, y compris un résumé [L2] qui ne contenait pas le code demandé, et
@@ -363,10 +363,9 @@ def _niveau_de_source(args: dict[str, Any]) -> tuple[int, str | None]:
     """
     if "level" in args and args.get("level") is not None:
         return int(args.get("level") or 0), None
-    if os.environ.get("TS_LEVEL_BANDIT") != "1":
-        return 0, None
-    ctx_type = memory_db._detect_context_type(state._prefetcher.call_sequence)
-    return memory_db.thompson_sample_level(ctx_type), ctx_type
+    # Omitted level is always the full body (#121): never sampled, never
+    # abbreviated, so "no level" can not silently mean "no body".
+    return 0, None
 
 
 def _q_get_class_source(qfns, args: dict[str, Any]) -> str:
