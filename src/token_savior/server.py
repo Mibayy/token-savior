@@ -98,6 +98,9 @@ from token_savior.server_runtime import (
 # dans run() egalement.
 from token_savior.slot_manager import (
     _ProjectSlot,  # noqa: F401  -- re-export for tests/test_usage_stats.py
+    current_session_id,
+    reset_session_id,
+    set_session_id,
 )
 
 # Called once at module import so slots exist before any tool call.
@@ -1148,7 +1151,10 @@ def _dispatch_tool(name: str, arguments: dict[str, Any], record_symbol: str) -> 
         # TS_STICKY_ACTIVE freezes the promotion: with parallel agents in
         # sibling worktrees, one agent's hint must not repoint everyone
         # else's hint-less calls.
-        if project_hint and slot is not None and s._slot_mgr.active_root != slot.root:
+        # In a shared (HTTP) session an explicit hint stays per-call: it must
+        # not move even this session's default (only switch_project does).
+        if (project_hint and slot is not None and s._slot_mgr.active_root != slot.root
+                and current_session_id() is None):
             # Routed through noter_racine_active so the promotion is recorded
             # even when sticky mode refuses it: the tag below needs to know a
             # second project was in play, not just that the default moved.
@@ -1479,7 +1485,43 @@ def _run_sync_tool(name: str, arguments: dict[str, Any], record_symbol) -> objec
     return _dispatch_tool(name, arguments, record_symbol)
 
 
+# True only in the shared HTTP server: each MCP session then gets its own default
+# project (see SlotManager.active_root). Stays False for stdio, which is unchanged.
+_SESSION_SCOPED = False
+
+
+def _session_key() -> str | None:
+    """Stable id of the MCP session serving the current request (SDK 1.x)."""
+    try:
+        from .server_state import get_server
+        session = getattr(get_server().request_context, "session", None)
+    except Exception:
+        return None
+    if session is None:
+        return None
+    key = getattr(session, "_ts_session_key", None)
+    if key is None:
+        import uuid
+        key = uuid.uuid4().hex
+        try:
+            session._ts_session_key = key
+        except Exception:
+            return None
+    return key
+
+
 async def call_tool(name: str, arguments: dict[str, Any]) -> list:
+    """Entry point; binds the MCP session to this call when running shared."""
+    if not _SESSION_SCOPED:
+        return await _call_tool_impl(name, arguments)
+    token = set_session_id(_session_key() or "anonymous")
+    try:
+        return await _call_tool_impl(name, arguments)
+    finally:
+        reset_session_id(token)
+
+
+async def _call_tool_impl(name: str, arguments: dict[str, Any]) -> list:
 
     # Latency instrumentation: always record, regardless of TOKEN_SAVIOR_TRACE.
     # Wall-clock cost measured at <1ms per call (see tests/test_latency.py).
@@ -1490,11 +1532,13 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list:
     # Ask the client which folders the user has open. Once per session, here
     # because this is the first place a session object exists. Silent no-op on
     # clients that do not implement `roots`.
+    # Skipped when shared: it registers and promotes roots process-wide.
     try:
         from .server_runtime import sync_client_roots
         from .server_state import get_server
         _ctx = getattr(get_server(), "request_context", None)
-        await sync_client_roots(getattr(_ctx, "session", None))
+        if not _SESSION_SCOPED:
+            await sync_client_roots(getattr(_ctx, "session", None))
     except Exception:
         pass
 
@@ -1675,7 +1719,12 @@ def _serveur_sdk2():
         extras["cache_hints"] = cache_hints
     rappels.update({k: v for k, v in extras.items() if k in accepte and v is not None})
     return Server("token-savior-recall", **rappels)
-async def main():
+async def main(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765):
+    global _SESSION_SCOPED
+    if transport == "http":
+        if _sdk_mcp_majeur() >= 2:
+            raise SystemExit("token-savior: --transport http needs the MCP SDK 1.x (installed: 2.x).")
+        _SESSION_SCOPED = True
     # Aucun projet configure ? On en cherche, plutot que de demarrer aveugle.
     # Ici et pas a l'import : `_register_roots` tourne au niveau module, donc
     # deviner la-bas se declenchait dans chaque test important le serveur.
@@ -1741,6 +1790,10 @@ async def main():
                 return _res.read_observation_resource(uri)
         except Exception:
             pass
+    if transport == "http":
+        from .http_transport import serve_http
+        await serve_http(server, host, port, os.environ.get("TOKEN_SAVIOR_HTTP_TOKEN") or None)
+        return
     async with stdio_server() as (read_stream, write_stream):
         if _TRACE_REQUESTS:
             print("[token-savior] startup: server.run loop entered", file=sys.stderr, flush=True)
@@ -1751,11 +1804,26 @@ async def main():
         )
 
 
+def parse_transport_args(argv: list[str] | None = None, env: dict[str, str] | None = None):
+    """CLI/env options for the transport. Defaults to stdio, as before."""
+    import argparse
+
+    env = os.environ if env is None else env
+    ap = argparse.ArgumentParser(prog="token-savior", add_help=False)
+    ap.add_argument("--transport", choices=["stdio", "http"],
+                    default=env.get("TOKEN_SAVIOR_TRANSPORT", "stdio"))
+    ap.add_argument("--host", default=env.get("TOKEN_SAVIOR_HTTP_HOST", "127.0.0.1"))
+    ap.add_argument("--port", type=int, default=int(env.get("TOKEN_SAVIOR_HTTP_PORT", "8765")))
+    ns, _unknown = ap.parse_known_args(argv)
+    return ns
+
+
 def main_sync():
     """Synchronous entry point for console_scripts."""
     import asyncio
 
-    asyncio.run(main())
+    ns = parse_transport_args(sys.argv[1:])
+    asyncio.run(main(ns.transport, ns.host, ns.port))
 
 
 if __name__ == "__main__":
