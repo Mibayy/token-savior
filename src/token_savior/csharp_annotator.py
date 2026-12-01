@@ -177,17 +177,85 @@ def _extract_params(raw: str) -> list[str]:
 _NAMESPACE_RE = re.compile(r"^\s*namespace\s+([\w.]+)")
 
 # Type declaration: [modifiers] [partial] (class|interface|struct|enum|record [class|struct]) Name<T> [: Base, IFace]
+#
+# The regex is matched against the *joined header* (see ``_match_type_header``):
+# every line of the declaration up to and including the one holding the opening
+# brace or the terminating semicolon, joined with single spaces. That makes
+# Allman braces, base lists / ``where`` clauses on following lines and positional
+# records with multi-line parameter lists all look like a single line here.
 _TYPE_RE = re.compile(
     r"^\s*"
-    r"(?:(?:public|private|protected|internal|static|abstract|sealed|partial|new|readonly|unsafe)\s+)*"
+    r"(?:(?:public|private|protected|internal|static|abstract|sealed|partial|new|readonly|unsafe|file|ref)\s+)*"
     r"(?:(?:record)\s+)?"  # record class / record struct
     r"(class|interface|struct|enum|record)\s+"
     r"(\w+)"  # name
-    r"(?:<[^>]*>)?"  # optional generic params
-    r"(?:\s*\([^)]*\))?"  # optional positional record params
+    r"(?:\s*<[^>]*>)?"  # optional generic params
+    r"(?:\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))?"  # optional positional record / primary ctor params
     r"(?:\s*:\s*([^{;]+?))?"  # optional base list
     r"\s*(?:\{|;|where\s)"  # opening brace, semicolon, or where clause
 )
+
+# Cheap pre-filter on the first line of a declaration: type keyword + name.
+_TYPE_START_RE = re.compile(
+    r"^\s*"
+    r"(?:(?:public|private|protected|internal|static|abstract|sealed|partial|new|readonly|unsafe|file|ref)\s+)*"
+    r"(?:record\s+)?(?:class|interface|struct|enum|record)\s+\w+"
+)
+
+_LEADING_ATTRS_RE = re.compile(r"^\s*(?:\[[^\]]*\]\s*)+")
+
+# A declaration header never spans more lines than this.
+_MAX_HEADER_LINES = 40
+
+
+def _strip_line_comment(line: str) -> str:
+    """Drop a trailing // comment (best effort, ignores // inside string literals)."""
+    idx = line.find("//")
+    if idx < 0:
+        return line
+    if line.count('"', 0, idx) % 2:
+        return line
+    return line[:idx]
+
+
+def _match_type_header(
+    lines: list[str], i: int
+) -> tuple[re.Match, int, str] | None:
+    """Match a type declaration starting at line ``i``.
+
+    Returns ``(match, header_end, terminator)`` where ``header_end`` is the
+    0-based index of the line that holds the opening ``{`` or terminating ``;``
+    and ``terminator`` is that character; or ``None`` when line ``i`` does not
+    start a type declaration.
+    """
+    first = _LEADING_ATTRS_RE.sub("", lines[i], count=1)
+    if not _TYPE_START_RE.match(first):
+        return None
+
+    parts: list[str] = []
+    paren = 0
+    last = min(len(lines), i + _MAX_HEADER_LINES)
+    for k in range(i, last):
+        text = _strip_line_comment(first if k == i else lines[k])
+        end_col: int | None = None
+        term = ""
+        for col, ch in enumerate(text):
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren -= 1
+            elif paren <= 0 and ch in "{;":
+                end_col, term = col, ch
+                break
+        if end_col is not None:
+            parts.append(text[: end_col + 1])
+            m = _TYPE_RE.match(" ".join(p.strip() for p in parts))
+            if m is None:
+                return None
+            return m, k, term
+        parts.append(text)
+    return None
+
 
 # Method/constructor: [modifiers] ReturnType Name<T>(params) { or => or ;
 # We match: [modifiers] <identifier> <identifier>(<...>) to distinguish from control flow
@@ -322,30 +390,57 @@ def _handle_csharp_namespace(lines: list[str], i: int, total_lines: int) -> int 
 # ---------------------------------------------------------------------------
 
 
+_METHOD_TERMINATOR_RE = re.compile(r"\{|=>|;")
+
+
 def _find_method_end(lines: list[str], j: int, boundary: int) -> int:
-    """Find the end line of a method starting at j, bounded by boundary."""
-    rest_after_paren = ""
-    scan_end = min(j + 3, boundary)
-    for scan_j in range(j, scan_end + 1):
-        rest_after_paren += lines[scan_j]
+    """Find the end line of a method starting at j, bounded by boundary.
 
-    if "{" in rest_after_paren:
-        brace_line = j
-        while brace_line <= scan_end and "{" not in lines[brace_line]:
-            brace_line += 1
-        return _find_brace_end(lines, brace_line)
+    The parameter list may span several lines; the body kind is decided by the
+    first ``{``, ``=>`` or ``;`` found after the closing parenthesis (so a
+    bodiless ``void A();`` is not glued to the next method's body).
+    """
+    _, params_end = _find_method_params(lines, j)
 
-    if "=>" in rest_after_paren:
-        method_end = j
-        while method_end < boundary and ";" not in lines[method_end]:
-            method_end += 1
-        return method_end
+    # Text after the closing paren of the parameter list.
+    depth = 0
+    seen_open = False
+    tail = ""
+    for idx in range(j, params_end + 1):
+        line = lines[idx]
+        for col, ch in enumerate(line):
+            if ch == "(":
+                depth += 1
+                seen_open = True
+            elif ch == ")":
+                depth -= 1
+                if seen_open and depth == 0 and idx == params_end:
+                    tail = line[col + 1 :]
+                    break
+        if tail or (idx == params_end):
+            break
+    scan_end = min(params_end + 3, boundary)
+    tail_lines = [tail] + [lines[k] for k in range(params_end + 1, scan_end + 1)]
 
-    # Abstract/interface method: ends at semicolon
-    method_end = j
-    while method_end < boundary and ";" not in lines[method_end]:
-        method_end += 1
-    return method_end
+    for offset, text in enumerate(tail_lines):
+        m = _METHOD_TERMINATOR_RE.search(_strip_line_comment(text))
+        if not m:
+            continue
+        line_idx = params_end + offset
+        if m.group(0) == "{":
+            return _find_brace_end(lines, line_idx)
+        if m.group(0) == "=>":
+            end = line_idx
+            while end < boundary and ";" not in lines[end]:
+                end += 1
+            return end
+        return line_idx  # ';'
+
+    # Nothing found nearby: fall back to the next semicolon.
+    end = params_end
+    while end < boundary and ";" not in lines[end]:
+        end += 1
+    return end
 
 
 # ---------------------------------------------------------------------------
@@ -373,15 +468,13 @@ def _extract_type_methods(
         mline = lines[j].strip()
 
         # Skip nested types
-        nested_type_m = _TYPE_RE.match(mline)
-        if nested_type_m:
-            if "{" in mline or (j + 1 < total_lines and "{" in lines[j + 1].strip()):
-                nested_end = _find_brace_end(lines, j)
-                for k in range(j, nested_end + 1):
-                    consumed.add(k)
-                j = nested_end + 1
-                continue
-            j += 1
+        nested = _match_type_header(lines, j)
+        if nested:
+            _, nested_hdr, nested_term = nested
+            nested_end = _find_brace_end(lines, nested_hdr) if nested_term == "{" else nested_hdr
+            for k in range(j, nested_end + 1):
+                consumed.add(k)
+            j = nested_end + 1
             continue
 
         # Skip empty, comments, attributes, doc comments
@@ -436,49 +529,41 @@ def _handle_csharp_type(
     classes: list[ClassInfo],
 ) -> int | None:
     """Handle a type declaration at line i. Returns next line index or None if not a match."""
-    stripped = lines[i].strip()
-    type_m = _TYPE_RE.match(stripped)
-    if not type_m:
+    header = _match_type_header(lines, i)
+    if header is None:
         return None
+    type_m, hdr_end, terminator = header
 
     type_kind = type_m.group(1)
     type_name = type_m.group(2)
     base_str = type_m.group(3)
 
     attrs, docstring = _collect_attrs_and_docs(lines, i)
-
     base_classes = _parse_base_classes(base_str)
 
-    # Find body end
-    type_end = _find_type_end(lines, i, stripped, total_lines)
-    if type_end is None:
-        # Brace further down (after where clause) but ends with ;
-        scan = i + 1
-        while scan < total_lines and "{" not in lines[scan] and ";" not in lines[scan]:
-            scan += 1
-        if scan < total_lines and "{" in lines[scan]:
-            type_end = _find_brace_end(lines, scan)
-        else:
-            type_end = scan if scan < total_lines else i
-            for k in range(i, type_end + 1):
-                consumed.add(k)
-            classes.append(
-                ClassInfo(
-                    name=type_name,
-                    line_range=LineRange(start=i + 1, end=type_end + 1),
-                    base_classes=base_classes,
-                    methods=[],
-                    decorators=attrs,
-                    docstring=docstring,
-                )
+    if terminator == ";":
+        # Bodiless: ``record Foo(int X);`` / ``class Foo;``
+        for k in range(i, hdr_end + 1):
+            consumed.add(k)
+        classes.append(
+            ClassInfo(
+                name=type_name,
+                line_range=LineRange(start=i + 1, end=hdr_end + 1),
+                base_classes=base_classes,
+                methods=[],
+                decorators=attrs,
+                docstring=docstring,
             )
-            return type_end + 1
+        )
+        return hdr_end + 1
+
+    type_end = _find_brace_end(lines, hdr_end)
 
     # Extract methods within the type body (skip enums)
     type_methods: list[FunctionInfo] = []
     if type_kind != "enum":
         type_methods = _extract_type_methods(
-            lines, type_name, i + 1, type_end, total_lines, consumed, functions
+            lines, type_name, hdr_end + 1, type_end, total_lines, consumed, functions
         )
 
     classes.append(
@@ -505,22 +590,12 @@ def _parse_base_classes(base_str: str | None) -> list[str]:
     for base in base_str.split(","):
         base = base.strip()
         base = re.sub(r"<.*>", "", base).strip()
+        base = re.sub(r"\(.*$", "", base).strip()
         if base.startswith("where ") or not base:
             continue
         if base and base[0].isupper():
             base_classes.append(base)
     return base_classes
-
-
-def _find_type_end(
-    lines: list[str], i: int, stripped: str, total_lines: int
-) -> int | None:
-    """Find the end line of a type body. Returns line index or None if needs further scanning."""
-    if "{" in stripped or (i + 1 < total_lines and "{" in lines[i + 1].strip()):
-        return _find_brace_end(lines, i)
-    if stripped.rstrip().endswith(";"):
-        return i
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -628,7 +703,9 @@ def annotate_csharp(source: str, source_name: str = "<source>") -> StructuralMet
 
         stripped = lines[i].strip()
 
-        if _should_skip_pass1(stripped):
+        if _should_skip_pass1(stripped) and not (
+            stripped.startswith("[") and _match_type_header(lines, i)
+        ):
             i += 1
             continue
 
