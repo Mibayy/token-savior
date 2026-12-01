@@ -32,6 +32,7 @@ import re
 import subprocess
 import sys
 from typing import Any
+
 from token_savior.proc import resolve_command
 
 DEFAULT_MODEL = "haiku"

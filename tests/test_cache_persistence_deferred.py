@@ -104,7 +104,8 @@ def test_atomic_write_leaves_old_cache_on_failure(tmp_path, monkeypatch):
     idx = _index(root)
     cm.save(idx)
     path = cm.path()
-    before = open(path).read()
+    with open(path) as fh:
+        before = fh.read()
     assert json.loads(before)["version"] == 2
 
     def boom(*a, **k):
@@ -114,13 +115,14 @@ def test_atomic_write_leaves_old_cache_on_failure(tmp_path, monkeypatch):
     idx.total_files = 999
     cm.save(idx)  # swallows and logs, as before
     monkeypatch.undo()
-    assert open(path).read() == before  # untouched, still valid JSON
+    with open(path) as fh:
+        assert fh.read() == before  # untouched, still valid JSON
     assert not [f for f in os.listdir(root) if f.endswith(".tmp")]
     assert CacheManager(root, 2).load() is not None
 
 
 def test_restart_loads_consistent_cache(mgr):
-    m, root, writes = mgr
+    m, root, _writes = mgr
     idx = _index(root)
     m._save_cache(idx, force=True)
     loaded = CacheManager(root, 2).load()

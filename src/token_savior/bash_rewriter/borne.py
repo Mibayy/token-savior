@@ -95,9 +95,7 @@ def peut_envelopper(commande: str) -> bool:
     c = commande.strip()
     if not c or len(c) > 60_000:
         return False
-    if _JAMAIS.search(c) or _FOND.search(c):
-        return False
-    return True
+    return not (_JAMAIS.search(c) or _FOND.search(c))
 
 
 def envelopper(commande: str) -> str:

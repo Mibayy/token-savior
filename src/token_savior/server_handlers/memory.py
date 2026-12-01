@@ -23,8 +23,8 @@ from typing import Any
 from token_savior import memory_db
 from token_savior import server_state as state
 from token_savior._compat import TextContent, types
-from token_savior.server_runtime import _resolve_project_root
 from token_savior.proc import resolve_command
+from token_savior.server_runtime import _resolve_project_root
 
 # ---------------------------------------------------------------------------
 # Helpers

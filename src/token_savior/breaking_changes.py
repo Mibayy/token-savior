@@ -17,8 +17,8 @@ from enum import Enum
 from token_savior.git_tracker import get_changed_files
 from token_savior.java_annotator import annotate_java
 from token_savior.models import ProjectIndex
-from token_savior.symbol_hash import compute_body_hash
 from token_savior.proc import resolve_command
+from token_savior.symbol_hash import compute_body_hash
 
 # ---------------------------------------------------------------------------
 # Data model

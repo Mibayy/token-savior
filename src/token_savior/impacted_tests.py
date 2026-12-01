@@ -8,8 +8,8 @@ from pathlib import PurePosixPath
 
 from token_savior.models import ProjectIndex
 from token_savior.output_helpers import truncate_output
-from token_savior.project_actions import discover_project_actions, summarize_command_output
 from token_savior.proc import resolve_command
+from token_savior.project_actions import discover_project_actions, summarize_command_output
 
 
 def find_impacted_test_files(

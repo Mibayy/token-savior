@@ -4,10 +4,10 @@ and the opt-in Streamable HTTP transport."""
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack
 import socket
 import threading
 import time
+from contextlib import AsyncExitStack
 
 import pytest
 
@@ -109,7 +109,7 @@ def test_dispatch_precedence_and_isolation(two_projects):
         finally:
             reset_session_id(tok)
 
-    sw = lambda sid, p: _as_session(  # noqa: E731
+    sw = lambda sid, p: _as_session(
         sid, srv._dispatch_tool, "switch_project", {"name": p}, "")
     sw("s1", b)
     assert "mod.py" in call("s1", name="only_in_beta")           # session default
@@ -170,9 +170,9 @@ def _free_port():
 class _Live:
     def __init__(self, token=None):
         import uvicorn
+        from mcp.server import Server
 
         from token_savior.http_transport import build_app
-        from mcp.server import Server
 
         if srv._sdk_mcp_majeur() >= 2:
             self.server = srv._serveur_sdk2()
@@ -243,7 +243,7 @@ def test_http_two_sessions_different_projects(live, two_projects):
     mgr.active_root = a
 
     async def go():
-        txt = lambda r: "".join(c.text for c in r.content)  # noqa: E731
+        txt = lambda r: "".join(c.text for c in r.content)
         async with AsyncExitStack() as st:
             c1 = await _open(st, live.url)
             c2 = await _open(st, live.url)

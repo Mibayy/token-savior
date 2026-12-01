@@ -16,6 +16,7 @@ import sys
 import time
 from pathlib import Path
 
+
 def _entier(nom: str, defaut: int) -> int:
     try:
         return max(200, int(os.environ.get(nom, defaut)))

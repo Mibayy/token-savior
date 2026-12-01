@@ -24,11 +24,12 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
 from token_savior.proc import resolve_command
 
 _WORKER_PATH = Path(__file__).parent / "worker.mjs"
 _NODE_BIN = os.environ.get("TS_CODE_MODE_NODE", "node")
-_PERMISSION_FLAG: "list[str] | None" = None
+_PERMISSION_FLAG: list[str] | None = None
 
 
 def _permission_flags() -> list[str]:
@@ -50,7 +51,7 @@ def _permission_flags() -> list[str]:
             r = subprocess.run(
                 [*resolve_command([_NODE_BIN]), flag, f"--allow-fs-read={worker}", worker],
                 input="{\"type\":\"shutdown\"}\n",
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, timeout=10, check=False,
                 env={**os.environ, "NODE_OPTIONS": "--no-warnings"},
             )
         except (OSError, subprocess.SubprocessError):

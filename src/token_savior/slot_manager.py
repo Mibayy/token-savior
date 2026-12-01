@@ -207,7 +207,7 @@ def _persist_registered_root(root: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-_LIVE_MANAGERS: "weakref.WeakSet[SlotManager]" = weakref.WeakSet()
+_LIVE_MANAGERS: weakref.WeakSet[SlotManager] = weakref.WeakSet()
 _EXIT_HOOK_LOCK = threading.Lock()
 _exit_hook_registered = False
 

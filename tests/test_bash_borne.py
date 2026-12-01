@@ -9,14 +9,14 @@ import pytest
 
 RACINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RACINE / "src"))
-from token_savior.bash_rewriter import borne  # noqa: E402
+from token_savior.bash_rewriter import borne
 
 
 def lancer(commande, env=None, cwd=None):
     """La commande enveloppée dans un vrai bash ; rend (sortie, code, cwd final)."""
     script = borne.envelopper(commande) + '\n__rc=$?; echo "@@pwd=$(pwd)"; exit $__rc'
     e = {**os.environ, **(env or {})}
-    p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=e, cwd=cwd, timeout=60)
+    p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=e, cwd=cwd, timeout=60, check=False)
     sortie, _, fin = p.stdout.rpartition("@@pwd=")
     return sortie, p.returncode, fin.strip()
 
@@ -100,7 +100,7 @@ def test_autorisations_jamais_elargies(monkeypatch):
 def test_hook_complet(monkeypatch):
     ev = {"tool_name": "Bash", "tool_input": {"command": "python3 x.py", "description": "d"}, "permission_mode": "bypassPermissions", "cwd": "/tmp"}
     env = {**os.environ, "TS_BASH_BORNE": "1", "TS_BASH_REWRITE": "0"}
-    p = subprocess.run([sys.executable, str(RACINE / "hooks/bash_rewriter_hook.py")], input=json.dumps(ev), capture_output=True, text=True, env=env)
+    p = subprocess.run([sys.executable, str(RACINE / "hooks/bash_rewriter_hook.py")], input=json.dumps(ev), capture_output=True, text=True, env=env, check=False)
     out = json.loads(p.stdout)["hookSpecificOutput"]
     assert "permissionDecision" not in out
     assert out["updatedInput"]["command"].startswith("{\npython3 x.py\n}") and out["updatedInput"]["description"] == "d"
