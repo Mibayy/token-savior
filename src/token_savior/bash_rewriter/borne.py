@@ -98,9 +98,27 @@ def peut_envelopper(commande: str) -> bool:
     return not (_JAMAIS.search(c) or _FOND.search(c))
 
 
+def _python_du_filtre() -> str:
+    """Interpréteur du filtre : TOKEN_SAVIOR_PYTHON, sinon le venv du VPS s'il est lisible, sinon l'actuel.
+
+    Un ``exists()`` sur un /root illisible lève PermissionError (runner CI) : chaque sonde est protégée.
+    """
+    choisi = os.environ.get("TOKEN_SAVIOR_PYTHON", "").strip()
+    if choisi:
+        return choisi
+    try:
+        if VENV_PY.exists() and os.access(VENV_PY, os.X_OK):
+            return str(VENV_PY)
+    except OSError:
+        pass
+    import sys
+
+    return sys.executable or "python3"
+
+
 def envelopper(commande: str) -> str:
     """La commande, exécutée dans le shell courant, sortie filtrée par borne_sortie.py, code de sortie conservé."""
-    py = str(VENV_PY) if VENV_PY.exists() else "/usr/bin/python3"
+    py = _python_du_filtre()
     b64 = base64.b64encode(commande.encode("utf-8")).decode("ascii")
     filtre = f"{shlex.quote(py)} {shlex.quote(str(FILTRE))} {b64}"
     return ("{\n" + commande.rstrip("\n") + "\n} > >(" + filtre + ") 2>&1; __ts_rc=$?; wait $! 2>/dev/null; (exit $__ts_rc)")
