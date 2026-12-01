@@ -34,96 +34,171 @@ function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
 }
 
-function makeTools(allowed) {
-  const tools = {};
-  for (const t of allowed) {
-    tools[t] = (args) => {
-      const id = nextCallId++;
-      return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
-        emit({ type: 'call', id, tool: t, args: args ?? {} });
-      });
-    };
-  }
-  return tools;
-}
+// ---------------------------------------------------------------------------
+// Sandbox design (issue #126)
+//
+// The user script runs in a vm context created from a null-prototype object
+// with string code generation disabled. NO host-realm object or function is
+// ever placed in the context: any host function exposes `.constructor`, whose
+// chain reaches the host `Function` and therefore `process`.
+//
+// Instead, a bootstrap script is run INSIDE the context. It receives exactly
+// one host function (`bridge`) as a parameter of a strict-mode closure, builds
+// the `tools` facade / console / timers out of in-context objects, and only
+// ever passes primitive strings through the bridge. Results come back through
+// an in-context `deliver` function owned by the host. The user script cannot
+// reach the closure variable `bridge`.
+// ---------------------------------------------------------------------------
 
-function makeConsole(execId) {
-  const serialize = (a) => (typeof a === 'string' ? a : JSON.stringify(a));
-  return {
-    log: (...args) =>
-      emit({ type: 'log', exec_id: execId, level: 'info', value: args.map(serialize).join(' ') }),
-    error: (...args) =>
-      emit({ type: 'log', exec_id: execId, level: 'error', value: args.map(serialize).join(' ') }),
-    warn: (...args) =>
-      emit({ type: 'log', exec_id: execId, level: 'warn', value: args.map(serialize).join(' ') }),
-    info: (...args) =>
-      emit({ type: 'log', exec_id: execId, level: 'info', value: args.map(serialize).join(' ') }),
-    debug: (...args) =>
-      emit({ type: 'log', exec_id: execId, level: 'debug', value: args.map(serialize).join(' ') }),
+const BOOTSTRAP = `(function (bridge, toolNames) {
+  'use strict';
+  const stringify = JSON.stringify;
+  const parse = JSON.parse;
+  const PromiseC = Promise;
+  const thenOf = Promise.prototype.then;
+  const callWithThis = Function.prototype.call;
+  const pend = new Map();
+  const timers = new Map();
+  const ser = (a) => {
+    if (typeof a === 'string') return a;
+    try { const r = stringify(a); return r === undefined ? String(a) : r; }
+    catch (e) { return String(a); }
   };
+  const mk = (level) => (...args) => {
+    bridge('log', level, args.map(ser).join(' '));
+  };
+  const tools = {};
+  for (const name of toolNames) {
+    tools[name] = (args) => new PromiseC((resolve, reject) => {
+      let payload;
+      try { payload = stringify(args === undefined ? {} : args); }
+      catch (e) { reject(new Error('tool args not serializable')); return; }
+      const id = bridge('call', name, payload === undefined ? '{}' : payload);
+      pend.set(id, { resolve, reject });
+    });
+  }
+  Object.freeze(tools);
+  const consoleObj = { log: mk('info'), error: mk('error'), warn: mk('warn'),
+                       info: mk('info'), debug: mk('debug') };
+  globalThis.tools = tools;
+  globalThis.console = consoleObj;
+  globalThis.setTimeout = (fn, ms) => {
+    const id = bridge('timer', String(Number(ms) || 0), '');
+    timers.set(id, fn);
+    return id;
+  };
+  globalThis.clearTimeout = (id) => { timers.delete(id); bridge('cleartimer', String(id), ''); };
+  const deliver = (kind, id, payload) => {
+    if (kind === 'timer') {
+      const fn = timers.get(id);
+      timers.delete(id);
+      if (typeof fn === 'function') fn();
+      return;
+    }
+    const p = pend.get(id);
+    if (!p) return;
+    pend.delete(id);
+    if (kind === 'result') p.resolve(parse(payload));
+    else p.reject(new Error(payload));
+  };
+  // Settle a script promise without the host ever touching it.
+  const track = (promise) => {
+    callWithThis.call(thenOf, promise,
+      (v) => {
+        let out;
+        try { out = v === undefined ? 'null' : stringify(v); } catch (e) { bridge('error', 'result not serializable: ' + String(e), ''); return; }
+        bridge('final', out === undefined ? 'null' : out, '');
+      },
+      (err) => {
+        let msg = '', stack = '';
+        try { msg = String(err && err.message ? err.message : err); stack = String(err && err.stack ? err.stack : ''); } catch (e) { msg = 'error'; }
+        bridge('error', msg, stack);
+      });
+  };
+  return [deliver, track];
+})`;
+
+function createSandbox(execId, allowed) {
+  const sandbox = Object.create(null);
+  const context = vm.createContext(sandbox, {
+    name: `ts_execute_${execId}`,
+    codeGeneration: { strings: false, wasm: false },
+  });
+  const timerHandles = new Map();
+  let nextTimerId = 1;
+  let deliver;
+  const settle = { done: false };
+
+  const finishExec = () => {
+    settle.done = true;
+    for (const h of timerHandles.values()) clearTimeout(h);
+    timerHandles.clear();
+    pending.clear();
+  };
+
+  const bridge = (kind, a, b) => {
+    // Only primitives cross; every branch returns a number/undefined.
+    try {
+      kind = String(kind); a = String(a); b = String(b);
+      if (kind === 'log') {
+        emit({ type: 'log', exec_id: execId, level: a, value: b });
+      } else if (kind === 'call') {
+        const id = nextCallId++;
+        pending.set(id, true);
+        emit({ type: 'call', id, tool: a, args: JSON.parse(b) });
+        return id;
+      } else if (kind === 'timer') {
+        const id = nextTimerId++;
+        const h = setTimeout(() => {
+          timerHandles.delete(id);
+          try { deliver('timer', id, ''); } catch {}
+        }, Math.max(0, Number(a) || 0));
+        timerHandles.set(id, h);
+        return id;
+      } else if (kind === 'cleartimer') {
+        const h = timerHandles.get(Number(a));
+        if (h) clearTimeout(h);
+        timerHandles.delete(Number(a));
+      } else if (kind === 'final') {
+        finishExec();
+        emit({ type: 'final', exec_id: execId, value: JSON.parse(a) });
+      } else if (kind === 'error') {
+        finishExec();
+        emit({ type: 'error', exec_id: execId, message: a, stack: b });
+      }
+    } catch (err) {
+      emit({ type: 'error', exec_id: execId, message: 'bridge failure: ' + String(err && err.message), stack: '' });
+    }
+    return undefined;
+  };
+
+  const boot = new vm.Script(BOOTSTRAP, { filename: 'ts_execute_bootstrap.js' }).runInContext(context);
+  const [deliverFn, track] = boot(bridge, allowed.map(String));
+  deliver = deliverFn;
+  return { context, deliver: (k, i, p) => deliver(k, i, p), track, timerHandles, settle };
 }
 
-async function handleExec(msg) {
+let currentSandbox = null;
+
+function handleExec(msg) {
   const execId = msg.exec_id;
   currentExecId = execId;
-  const allowed = msg.allowed_tools || [];
-  const scriptB64 = msg.script_b64 || '';
-  const userBody = Buffer.from(scriptB64, 'base64').toString('utf8');
-
-  const tools = makeTools(allowed);
-  const sandboxConsole = makeConsole(execId);
-
-  // Fresh context per exec — no global leakage between scripts.
-  const context = vm.createContext({
-    tools,
-    console: sandboxConsole,
-    Promise,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    Buffer,
-    URL,
-    URLSearchParams,
-    TextEncoder,
-    TextDecoder,
-    JSON,
-    Math,
-    Date,
-    Array,
-    Object,
-    String,
-    Number,
-    Boolean,
-    Error,
-    RegExp,
-    Map,
-    Set,
-    WeakMap,
-    WeakSet,
-    Symbol,
-  });
-
-  const wrapped = `(async () => {\n${userBody}\n})()`;
-
+  const allowed = Array.isArray(msg.allowed_tools) ? msg.allowed_tools : [];
+  const userBody = Buffer.from(msg.script_b64 || '', 'base64').toString('utf8');
   try {
+    const sb = createSandbox(execId, allowed);
+    currentSandbox = sb;
+    const wrapped = `(async () => {\n${userBody}\n})()`;
     const script = new vm.Script(wrapped, { filename: `ts_execute_${execId}.js` });
-    const value = await script.runInContext(context);
-    emit({ type: 'final', exec_id: execId, value: value === undefined ? null : value });
+    const promise = script.runInContext(sb.context);
+    sb.track(promise);
   } catch (err) {
     emit({
       type: 'error',
       exec_id: execId,
       message: String(err && err.message ? err.message : err),
-      stack: err && err.stack ? err.stack : '',
+      stack: err && err.stack ? String(err.stack) : '',
     });
-  } finally {
-    currentExecId = null;
-    // Drop any pending tool-call promises from a crashed script — the parent
-    // is responsible for not sending stale {type:"result"} for this exec_id,
-    // but defensive clear keeps the map bounded across many execs.
-    pending.clear();
   }
 }
 
@@ -139,11 +214,18 @@ rl.on('line', (line) => {
   if (t === 'result' || t === 'error') {
     // Tool-call reply (id refers to a tools.* dispatch).
     if (msg.id == null) return;
-    const p = pending.get(msg.id);
-    if (!p) return;
+    if (!pending.has(msg.id) || !currentSandbox) return;
     pending.delete(msg.id);
-    if (t === 'result') p.resolve(msg.value);
-    else p.reject(new Error(msg.error || 'tool error'));
+    try {
+      if (t === 'result') {
+        const json = JSON.stringify(msg.value === undefined ? null : msg.value);
+        currentSandbox.deliver('result', msg.id, json);
+      } else {
+        currentSandbox.deliver('error', msg.id, String(msg.error || 'tool error'));
+      }
+    } catch (err) {
+      emit({ type: 'error', exec_id: currentExecId, message: 'deliver failure: ' + String(err && err.message), stack: '' });
+    }
   } else if (t === 'exec') {
     // Fire-and-forget; the script's lifecycle is its own promise chain.
     handleExec(msg);

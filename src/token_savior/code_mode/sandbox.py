@@ -27,6 +27,42 @@ from typing import Any
 
 _WORKER_PATH = Path(__file__).parent / "worker.mjs"
 _NODE_BIN = os.environ.get("TS_CODE_MODE_NODE", "node")
+_PERMISSION_FLAG: "list[str] | None" = None
+
+
+def _permission_flags() -> list[str]:
+    """Node permission-model flags, defense in depth for the worker (#126).
+
+    The worker only needs to read its own file: no child processes, no worker
+    threads, no fs write, no addons, no WASI. Probed once; returns [] on Node
+    versions without the permission model (the vm-context hardening in
+    worker.mjs still applies).
+    """
+    global _PERMISSION_FLAG
+    if _PERMISSION_FLAG is not None:
+        return _PERMISSION_FLAG
+    import subprocess
+
+    worker = str(_WORKER_PATH)
+    for flag in ("--permission", "--experimental-permission"):
+        try:
+            r = subprocess.run(
+                [_NODE_BIN, flag, f"--allow-fs-read={worker}", worker],
+                input="{\"type\":\"shutdown\"}\n",
+                capture_output=True, text=True, timeout=10,
+                env={**os.environ, "NODE_OPTIONS": "--no-warnings"},
+            )
+        except (OSError, subprocess.SubprocessError):
+            break
+        if r.returncode == 0 and '"ready"' in r.stdout:
+            _PERMISSION_FLAG = [flag, f"--allow-fs-read={worker}"]
+            return _PERMISSION_FLAG
+    _PERMISSION_FLAG = []
+    return _PERMISSION_FLAG
+
+
+def _node_argv() -> list[str]:
+    return [_NODE_BIN, *_permission_flags(), str(_WORKER_PATH)]
 
 
 
@@ -129,8 +165,7 @@ class _Worker:
         # self.proc. Le transport orphelin se plaignait plus tard au GC.
         self._neutraliser_transport(self.proc)
         self.proc = await asyncio.create_subprocess_exec(
-            _NODE_BIN,
-            str(_WORKER_PATH),
+            *_node_argv(),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
