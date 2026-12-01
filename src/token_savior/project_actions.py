@@ -10,6 +10,7 @@ import time
 import tomllib
 
 from token_savior.output_helpers import truncate_output
+from token_savior.proc import resolve_command
 
 
 def discover_project_actions(root_path: str) -> list[dict]:
@@ -230,7 +231,7 @@ def run_project_action(
     try:
         start = time.perf_counter()
         result = subprocess.run(
-            action["command"],
+            resolve_command(action["command"]),
             cwd=root_path,
             capture_output=True,
             check=False,
@@ -257,7 +258,7 @@ def run_project_action(
         return {
             "ok": False,
             "action": action,
-            "error": f"Command not found: {exc.filename}",
+            "error": f"Command not found: {exc.filename or action['command'][0]}",
             "timed_out": False,
         }
     except subprocess.TimeoutExpired as exc:

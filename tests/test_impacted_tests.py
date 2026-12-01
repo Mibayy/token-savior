@@ -201,7 +201,9 @@ class TestRunImpactedTests:
     def test_runs_filtered_gradle_tests_for_java_projects(self, tmp_path):
         index = _java_index(tmp_path)
 
-        with patch("token_savior.impacted_tests.subprocess.run") as mock_run:
+        # gradle need not be installed: only the mocked subprocess runs
+        with patch("token_savior.proc.shutil.which", return_value="/usr/bin/gradle"), \
+                patch("token_savior.impacted_tests.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(returncode=0, stdout="BUILD SUCCESSFUL\n", stderr="")
             result = run_impacted_tests(
                 index,

@@ -18,6 +18,7 @@ from token_savior.git_tracker import get_changed_files
 from token_savior.java_annotator import annotate_java
 from token_savior.models import ProjectIndex
 from token_savior.symbol_hash import compute_body_hash
+from token_savior.proc import resolve_command
 
 # ---------------------------------------------------------------------------
 # Data model
@@ -214,7 +215,7 @@ def _pourquoi_on_ne_peut_pas_comparer(root_path: str, since_ref: str) -> str | N
     """
     def git(*args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["git", *args],
+            resolve_command(["git", *args]),
             cwd=root_path,
             capture_output=True,
             stdin=subprocess.DEVNULL,
@@ -330,7 +331,7 @@ def _get_old_file_content(root_path: str, ref: str, file_path: str) -> str | Non
     """Return file content at *ref*, or None if it didn't exist."""
     try:
         result = subprocess.run(
-            ["git", "show", f"{ref}:{file_path}"],
+            resolve_command(["git", "show", f"{ref}:{file_path}"]),
             cwd=root_path,
             capture_output=True,
             check=False,

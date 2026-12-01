@@ -5,6 +5,8 @@ from __future__ import annotations
 import subprocess
 from dataclasses import dataclass, field
 
+from token_savior.proc import resolve_command
+
 
 @dataclass
 class GitChangeSet:
@@ -38,7 +40,7 @@ def is_git_repo(root_path: str) -> bool:
     """Check if the given path is inside a git work tree."""
     try:
         result = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
+            resolve_command(["git", "rev-parse", "--is-inside-work-tree"]),
             cwd=root_path,
             capture_output=True,
             check=False,
@@ -55,7 +57,7 @@ def get_head_commit(root_path: str) -> str | None:
     """Get the current HEAD commit hash."""
     try:
         result = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+            resolve_command(["git", "rev-parse", "HEAD"]),
             cwd=root_path,
             capture_output=True,
             check=False,
@@ -74,7 +76,7 @@ def get_git_status(root_path: str) -> dict:
     """Return a structured status summary for the git work tree."""
     try:
         result = subprocess.run(
-            ["git", "status", "--porcelain=1", "--branch"],
+            resolve_command(["git", "status", "--porcelain=1", "--branch"]),
             cwd=root_path,
             capture_output=True,
             check=False,
@@ -131,7 +133,7 @@ def get_changed_files(root_path: str, since_ref: str | None) -> GitChangeSet:
     # 4. Untracked files
     try:
         result = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard"],
+            resolve_command(["git", "ls-files", "--others", "--exclude-standard"]),
             cwd=root_path,
             capture_output=True,
             check=False,
@@ -170,7 +172,7 @@ def _parse_diff_output(
     """Parse git diff --name-status output into modified/added/deleted sets."""
     try:
         result = subprocess.run(
-            cmd,
+            resolve_command(cmd),
             cwd=root_path,
             capture_output=True,
             check=False,

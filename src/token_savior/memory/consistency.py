@@ -13,6 +13,7 @@ from typing import Any
 
 from token_savior.db_core import relative_age
 from token_savior.memory._facade import memory_db
+from token_savior.proc import resolve_command
 
 #: Validity below this threshold quarantines the observation.
 CONSISTENCY_QUARANTINE_THRESHOLD = 0.40
@@ -31,7 +32,7 @@ def check_symbol_staleness(project_root: str, symbol: str, obs_created_epoch: in
         if not project_root or not os.path.isdir(os.path.join(project_root, ".git")):
             return False
         result = subprocess.run(
-            ["git", "log", "-1", "--format=%ct", "-S", symbol, "--", "."],
+            resolve_command(["git", "log", "-1", "--format=%ct", "-S", symbol, "--", "."]),
             cwd=project_root,
             capture_output=True,
             check=False,
