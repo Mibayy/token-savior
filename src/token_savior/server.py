@@ -211,16 +211,39 @@ def _with_aliases(name: str, schema: dict) -> dict:
         spec = dict(props[canonical])
         spec["description"] = f"Alias de `{canonical}`. " + str(spec.get("description") or "")
         out["properties"][alias] = spec
-    required = schema.get("required")
-    if isinstance(required, list) and required:
-        alt = [list(required)]
-        for alias, canonical in table.items():
-            if canonical in required and alias in out["properties"]:
-                alt.append([alias if r == canonical else r for r in required])
-        if len(alt) > 1:
-            out.pop("required", None)
-            out["anyOf"] = [{"required": a} for a in alt]
+    # Racine du schema = objet simple. Un `anyOf`/`oneOf`/`allOf` a la racine est
+    # refuse par l'API Anthropic (`input_schema does not support oneOf, allOf,
+    # or anyOf at the top level`) : les clients masquent alors l'outil en
+    # silence (#120). Le nom canonique reste dans `required`, les alias sont
+    # des proprietes facultatives, et `_valider_arguments` traduit les alias
+    # AVANT de valider (le SDK, lui, ne valide plus : voir `run`).
     return out
+
+
+def _contrainte_d_entree(name: str, schema: dict) -> str:
+    """Texte « Input constraint » : ce que l'ancien `anyOf` disait au modele.
+
+    Le schema n'a plus de disjonction a la racine, mais l'appelant doit encore
+    savoir que `query` OU `pattern` suffit : on le dit dans la description.
+    """
+    table = _ARG_ALIASES.get(name)
+    required = schema.get("required") if isinstance(schema, dict) else None
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not table or not isinstance(required, list) or not required or not isinstance(props, dict):
+        return ""
+    alternatives = [list(required)]
+    for alias, canonical in table.items():
+        if canonical in required and alias in props:
+            alternatives.append([alias if r == canonical else r for r in required])
+    if len(alternatives) < 2:
+        return ""
+    groupes = " or ".join("(" + ", ".join(a) + ")" for a in alternatives)
+    return f"Input constraint: Provide parameters for at least one of: {groupes}."
+
+
+def _description_for(name: str, description: str, schema: dict) -> str:
+    contrainte = _contrainte_d_entree(name, schema)
+    return f"{contrainte}\n\n{description}" if contrainte else description
 
 
 def _schema_for(s: dict, name: str = "") -> dict:
@@ -230,8 +253,45 @@ def _schema_for(s: dict, name: str = "") -> dict:
 
 # TOOLS = liste de ToolDef (shim local). Le serveur MCP convertit en
 # mcp.types.Tool a la frontiere protocole, dans list_tools().
-TOOLS = [Tool(name=name, description=s["description"], inputSchema=_schema_for(s, name))
+TOOLS = [Tool(name=name,
+              description=_description_for(name, s["description"], _schema_for(s, name)),
+              inputSchema=_schema_for(s, name))
          for name, s in TOOL_SCHEMAS.items()]
+_SCHEMAS_PAR_OUTIL = {t.name: t.inputSchema for t in TOOLS}
+
+
+class ToolCallError(Exception):
+    """Echec d'un appel d'outil a signaler par `isError: true` (MCP 2025-11-25).
+
+    Un outil inconnu ou des arguments invalides sont des erreurs d'appel, pas
+    des resultats : rendre un contenu normal avec `isError: false` trompe le
+    client (#117). Le SDK 1.x transforme l'exception en `isError: true`; le
+    chemin SDK 2.x le fait dans `on_call_tool`.
+    """
+
+
+def _valider_arguments(name: str, arguments: dict) -> dict:
+    """Traduit les alias puis valide contre le schema annonce.
+
+    Le SDK validait avant la traduction : avec le canonique dans `required`,
+    un appel par alias etait donc refuse. On traduit d'abord, puis on valide.
+    """
+    arguments = _normalize_arguments(name, arguments)
+    schema = _SCHEMAS_PAR_OUTIL.get(name)
+    if not schema or not isinstance(arguments, dict):
+        return arguments
+    manquants = [r for r in (schema.get("required") or []) if r not in arguments]
+    if manquants:
+        message = _message_argument_obligatoire(name, KeyError(manquants[0]))
+        raise ToolCallError(message or f"Error: {name} requires '{manquants[0]}'.")
+    try:
+        import jsonschema
+        jsonschema.validate(instance=arguments, schema=schema)
+    except ImportError:
+        pass
+    except Exception as exc:  # jsonschema.ValidationError
+        raise ToolCallError(f"Input validation error: {getattr(exc, 'message', exc)}") from exc
+    return arguments
 
 
 # ---------------------------------------------------------------------------
@@ -1430,6 +1490,8 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list:
     except Exception:
         pass
 
+    arguments = _valider_arguments(name, arguments)
+
     record_symbol = _track_call(name, arguments)
     _lat_status = "ok"
     _lat_err: str | None = None
@@ -1459,6 +1521,10 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> list:
             )
         return _to_mcp_content(result)
 
+    except ToolCallError as e:
+        _lat_status = "err"
+        _lat_err = type(e).__name__
+        raise
     except Exception as e:
         _lat_status = "err"
         _lat_err = type(e).__name__
@@ -1523,7 +1589,11 @@ def _serveur_sdk2():
         return t.ListToolsResult(tools=await list_tools())
 
     async def on_call_tool(ctx, params):
-        contenu = await call_tool(params.name, dict(params.arguments or {}))
+        try:
+            contenu = await call_tool(params.name, dict(params.arguments or {}))
+        except ToolCallError as exc:
+            return t.CallToolResult(content=[t.TextContent(type="text", text=str(exc))],
+                                    is_error=True)
         return t.CallToolResult(content=contenu)
 
     rappels: dict[str, Any] = {"on_list_tools": on_list_tools, "on_call_tool": on_call_tool}
@@ -1592,7 +1662,9 @@ async def main():
     else:
         server = s.get_server()
         server.list_tools()(list_tools)
-        server.call_tool()(call_tool)
+        # validate_input=False : `call_tool` traduit les alias puis valide
+        # lui-meme (le SDK validerait avant la traduction).
+        server.call_tool(validate_input=False)(call_tool)
         from token_savior.server_handlers import discipline
 
         @server.list_prompts()

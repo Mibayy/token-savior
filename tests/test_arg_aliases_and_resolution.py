@@ -201,7 +201,7 @@ def test_le_schema_de_ts_execute_accepte_code() -> None:
     from token_savior.server import TOOLS
     schema = next(t.inputSchema for t in TOOLS if t.name == "ts_execute")
     assert "code" in schema["properties"]
-    assert {"required": ["code"]} in schema.get("anyOf", [])
+    assert "anyOf" not in schema and "script" in schema["required"]
 
 
 def test_une_seule_table_d_alias() -> None:

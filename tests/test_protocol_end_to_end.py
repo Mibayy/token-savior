@@ -126,11 +126,9 @@ def test_le_schema_annonce_les_alias(serveur) -> None:
     """Un alias accepte mais non declare reste invisible pour l'appelant."""
     schema = serveur.outils()["search_codebase"]["inputSchema"]
     assert "query" in schema.get("properties", {})
-    # et le `required` doit accepter l'un OU l'autre
-    if "required" in schema:
-        assert "pattern" not in schema["required"] or "anyOf" in schema
-    else:
-        assert "anyOf" in schema
+    # racine = objet simple (#120) : canonique obligatoire, alias facultatifs
+    assert "anyOf" not in schema
+    assert "pattern" in schema["required"] and "query" not in schema["required"]
 
 
 def test_le_canonique_gagne_si_les_deux_sont_fournis(serveur) -> None:

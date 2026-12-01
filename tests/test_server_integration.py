@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import asyncio
 import os
 import time
@@ -196,13 +197,13 @@ class TestPathTraversal:
 
             result = _run(
                 call_tool(
-                    "create_checkpoint",
-                    {"file_paths": ["../../../etc/passwd"], "label": "evil"},
+                    "checkpoint",
+                    {"op": "create", "file_paths": ["../../../etc/passwd"], "label": "evil"},
                 )
             )
             text = _text(result)
             # Should contain an error about unsafe path
-            assert "unsafe" in text.lower() or "error" in text.lower()
+            assert "unsafe" in text.lower() or "error" in text.lower(), text
         finally:
             _cleanup_slot(root)
 
