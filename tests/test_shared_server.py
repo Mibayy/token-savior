@@ -277,3 +277,86 @@ def test_http_bearer_token(two_projects, monkeypatch):
         ok = httpx.post(lv.url, json=body, headers={**h, "authorization": "Bearer s3cret"})
         assert ok.status_code == 200
     server_state._server_singleton = None
+
+
+# -- stateless mode (#123) ----------------------------------------------------
+
+@pytest.fixture
+def stateless_on(monkeypatch):
+    from token_savior import slot_manager
+
+    monkeypatch.setattr(slot_manager, "_STATELESS", True)
+    yield
+
+
+def _texte(res):
+    return "".join(getattr(c, "text", "") for c in res)
+
+
+def test_stateless_requires_project(two_projects, stateless_on):
+    mgr, a, _b = two_projects
+    out = _texte(srv._dispatch_tool("find_symbol", {"name": "only_in_alpha"}, ""))
+    assert "stateless mode" in out
+    out = _texte(srv._dispatch_tool("find_symbol", {"name": "only_in_alpha", "project": a}, ""))
+    assert "mod.py" in out
+    assert mgr.active_root == ""          # the hint promoted nothing
+
+
+def test_stateless_refuses_switch_project_and_ignores_defaults(two_projects, stateless_on):
+    mgr, a, b = two_projects
+    out = _texte(srv._dispatch_tool("switch_project", {"name": b}, ""))
+    assert "stateless mode" in out
+    mgr.active_root = a                    # setter is a no-op
+    assert mgr.active_root == ""
+
+
+def test_stateless_flag_parsing():
+    assert srv.parse_transport_args(["--stateless"], env={}).stateless is True
+    assert srv.parse_transport_args([], env={"TOKEN_SAVIOR_STATELESS": "1"}).stateless is True
+    assert srv.parse_transport_args([], env={}).stateless is False
+    ns = srv.parse_transport_args(["--slot-idle-minutes", "5"], env={})
+    assert ns.slot_idle_minutes == 5.0
+
+
+# -- idle slot eviction (#123) ------------------------------------------------
+
+def test_evict_idle_unloads_and_reloads(two_projects):
+    mgr, a, b = two_projects
+    for root in (a, b):
+        srv._dispatch_tool("find_symbol", {"name": "only_in_alpha", "project": root}, "")
+    assert mgr.projects[a].indexer is not None and mgr.projects[b].indexer is not None
+    gen = mgr.projects[a].cache_gen
+    t = time.monotonic()
+    mgr._last_used[a] = t - 3600
+    mgr._last_used[b] = t
+    assert mgr.evict_idle(600, now=t) == [a]
+    assert mgr.projects[a].indexer is None and mgr.projects[a].query_fns is None
+    assert mgr.projects[a].cache_gen > gen
+    assert mgr.projects[b].indexer is not None
+    assert a in mgr.projects               # still registered
+    out = _texte(srv._dispatch_tool("find_symbol", {"name": "only_in_alpha", "project": a}, ""))
+    assert "mod.py" in out                 # reloaded on demand
+    assert mgr.evict_idle(0) == []         # 0 disables
+
+
+def test_eviction_defaults_and_ts_execute_guard(two_projects, monkeypatch):
+    mgr, a, b = two_projects
+    monkeypatch.delenv("TOKEN_SAVIOR_SLOT_IDLE_MINUTES", raising=False)
+    monkeypatch.setattr(srv, "_SLOT_IDLE_MINUTES", None)
+    monkeypatch.setattr(srv, "_SESSION_SCOPED", False)
+    assert srv._slot_idle_seconds() == 0           # stdio: off
+    monkeypatch.setattr(srv, "_SESSION_SCOPED", True)
+    assert srv._slot_idle_seconds() == 1800        # shared: 30 min
+    monkeypatch.setenv("TOKEN_SAVIOR_SLOT_IDLE_MINUTES", "1")
+    assert srv._slot_idle_seconds() == 60
+
+    srv._dispatch_tool("find_symbol", {"name": "only_in_alpha", "project": a}, "")
+    t = time.monotonic()
+    mgr._last_used[a] = t - 3600
+    monkeypatch.setattr(srv, "_last_evict_check", 0.0)
+    monkeypatch.setattr(srv, "_ts_execute_running", 1)
+    assert srv._evict_idle_slots(now=t) == []      # never under a running script
+    monkeypatch.setattr(srv, "_ts_execute_running", 0)
+    assert srv._evict_idle_slots(now=t) == [a]
+    mgr._last_used[b] = t - 3600
+    assert srv._evict_idle_slots(now=t + 1) == []  # throttled to once a minute

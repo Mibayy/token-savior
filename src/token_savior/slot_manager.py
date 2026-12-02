@@ -256,6 +256,21 @@ def reset_session_id(token: contextvars.Token) -> None:
     _SESSION_ID.reset(token)
 
 
+# Stateless mode (#123): no default project at all. Every project-scoped call
+# names its project (``project=`` or an absolute path argument); nothing a call
+# does can change what another call resolves to.
+_STATELESS = os.environ.get("TOKEN_SAVIOR_STATELESS", "").lower() in ("1", "true", "yes", "on")
+
+
+def stateless() -> bool:
+    return _STATELESS
+
+
+def set_stateless(on: bool) -> None:
+    global _STATELESS
+    _STATELESS = bool(on)
+
+
 class SlotManager:
     """Manages project slots: lazy loading, caching, incremental updates."""
 
@@ -267,6 +282,8 @@ class SlotManager:
         self._cache_fp: dict[str, str] = {}
         self._cache_pending: dict[str, ProjectIndex] = {}
         self._cache_last_write: dict[str, float] = {}
+        # Last use of each loaded index (monotonic), for idle eviction.
+        self._last_used: dict[str, float] = {}
         _LIVE_MANAGERS.add(self)
         _register_exit_flush()
 
@@ -275,8 +292,11 @@ class SlotManager:
         """Default project for hint-less calls.
 
         Per-session when a session id is bound to the current call, else the
-        process-wide server default (stdio behaviour, unchanged).
+        process-wide server default (stdio behaviour, unchanged). Always empty
+        in stateless mode.
         """
+        if _STATELESS:
+            return ""
         sid = _SESSION_ID.get()
         if sid is not None:
             root = self._session_roots.get(sid)
@@ -286,6 +306,8 @@ class SlotManager:
 
     @active_root.setter
     def active_root(self, root: str) -> None:
+        if _STATELESS:
+            return
         sid = _SESSION_ID.get()
         if sid is None:
             self._server_active_root = root
@@ -297,6 +319,53 @@ class SlotManager:
 
     def forget_session(self, session_id: str) -> None:
         self._session_roots.pop(session_id, None)
+
+    def evict_idle(self, max_idle_s: float, now: float | None = None) -> list[str]:
+        """Unload the indexes nobody used for ``max_idle_s`` seconds (#123).
+
+        The project stays registered; its pending cache is written first, so the
+        next call reloads it from disk (``ensure``) instead of re-indexing.
+        Returns the evicted roots. ``max_idle_s <= 0`` disables eviction.
+        """
+        if max_idle_s <= 0:
+            return []
+        now = time.monotonic() if now is None else now
+        evicted: list[str] = []
+        for root, slot in list(self.projects.items()):
+            if slot.indexer is None:
+                continue
+            last = self._last_used.get(root)
+            if last is None:  # loaded before tracking started: start the clock now
+                self._last_used[root] = now
+                continue
+            if now - last < max_idle_s:
+                continue
+            index = self._cache_pending.get(root)
+            if index is not None:
+                try:
+                    fp = self._index_fingerprint(index)
+                    if fp != self._cache_fp.get(root):
+                        self._write_cache_now(index, fp)
+                    self._cache_pending.pop(root, None)
+                except Exception as exc:  # keep it loaded rather than lose changes
+                    print(f"[token-savior] Eviction skipped for {root}: {exc}", file=sys.stderr)
+                    continue
+            if slot.watcher is not None:
+                try:
+                    slot.watcher.stop()
+                except Exception:
+                    pass
+                slot.watcher = None
+            slot.indexer = None
+            slot.query_fns = None
+            slot._dir_mtimes = {}
+            slot._last_update_check = 0.0
+            slot.cache_gen += 1  # invalidates per-session result caches
+            self._last_used.pop(root, None)
+            evicted.append(root)
+        if evicted:
+            print(f"[token-savior] Evicted idle index(es): {', '.join(evicted)}", file=sys.stderr)
+        return evicted
 
     # -- helpers ----------------------------------------------------------
 
@@ -417,6 +486,7 @@ class SlotManager:
 
     def ensure(self, slot: _ProjectSlot) -> None:
         """Lazily initialize a project slot if not yet indexed."""
+        self._last_used[slot.root] = time.monotonic()
         if slot.indexer is not None:
             return
 
@@ -570,7 +640,7 @@ class SlotManager:
             gel = bool(server_state._STICKY_ACTIVE)
         except Exception:
             gel = os.environ.get("TS_STICKY_ACTIVE", "0").lower() in ("1", "true", "on")
-        if gel:
+        if gel or _STATELESS:
             return
         if _SESSION_ID.get() is not None:
             # Shared server: an explicit per-call hint never moves any default.

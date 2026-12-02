@@ -101,6 +101,8 @@ from token_savior.slot_manager import (
     current_session_id,
     reset_session_id,
     set_session_id,
+    set_stateless,
+    stateless,
 )
 
 # Called once at module import so slots exist before any tool call.
@@ -1121,6 +1123,8 @@ def _dispatch_tool(name: str, arguments: dict[str, Any], record_symbol: str) -> 
         raise ToolCallError(f"Error: unknown tool '{name}'")
 
     try:
+        if name == "switch_project" and stateless():
+            return [TextContent(type="text", text=_STATELESS_HINT)]
         meta_handler = _META_HANDLERS.get(name)
         if meta_handler is not None:
             return meta_handler(arguments)
@@ -1140,6 +1144,9 @@ def _dispatch_tool(name: str, arguments: dict[str, Any], record_symbol: str) -> 
             implicit = _implicit_project_path(arguments)
             if implicit is not None:
                 slot = s._slot_mgr.resolve_path(implicit)
+        if (slot is None and not project_hint and stateless()
+                and (name in _SLOT_HANDLERS or name in _QFN_HANDLERS)):
+            return [TextContent(type="text", text=_STATELESS_HINT)]
         if slot is None:
             slot, err = s._slot_mgr.resolve(project_hint)
         if err:
@@ -1387,12 +1394,17 @@ async def _handle_ts_execute(arguments: dict[str, Any]) -> list[types.TextConten
                 pass
         return text
 
-    outcome = await run_script_async(
-        script=script,
-        allowed_tools=ALLOWED_TOOLS,
-        dispatch=_dispatch_from_sandbox,
-        timeout_ms=timeout_ms,
-    )
+    global _ts_execute_running
+    _ts_execute_running += 1
+    try:
+        outcome = await run_script_async(
+            script=script,
+            allowed_tools=ALLOWED_TOOLS,
+            dispatch=_dispatch_from_sandbox,
+            timeout_ms=timeout_ms,
+        )
+    finally:
+        _ts_execute_running -= 1
 
     # Un script qui n'a rien rendu alors qu'il a appele des outils a presque
     # toujours oublie son `return` : le dire, plutot que de laisser lire un
@@ -1478,11 +1490,58 @@ _CALL_LOCK = asyncio.Lock()
 
 
 def _run_sync_tool(name: str, arguments: dict[str, Any], record_symbol) -> object:
-    if name == "ts_extended":
-        return _handle_ts_extended(arguments)
-    if name == "ts_search":
-        return _handle_ts_search(arguments)
-    return _dispatch_tool(name, arguments, record_symbol)
+    try:
+        if name == "ts_extended":
+            return _handle_ts_extended(arguments)
+        if name == "ts_search":
+            return _handle_ts_search(arguments)
+        return _dispatch_tool(name, arguments, record_symbol)
+    finally:
+        _evict_idle_slots()
+
+
+_STATELESS_HINT = (
+    "Error: stateless mode -- there is no default project. Pass project=<name or "
+    "path> (or an absolute file path) on every project-scoped call; switch_project "
+    "is disabled."
+)
+
+# Idle eviction (#123). None = default: 30 min on the shared HTTP server, off on
+# stdio (one client, one project: nothing to reclaim). TOKEN_SAVIOR_SLOT_IDLE_MINUTES
+# or --slot-idle-minutes override it; 0 disables.
+_SLOT_IDLE_MINUTES: float | None = None
+_EVICT_CHECK_EVERY_S = 60.0
+_last_evict_check = 0.0
+# ts_execute scripts dispatch tools outside _CALL_LOCK: never evict under them.
+_ts_execute_running = 0
+
+
+def _slot_idle_seconds() -> float:
+    minutes = _SLOT_IDLE_MINUTES
+    if minutes is None:
+        raw = os.environ.get("TOKEN_SAVIOR_SLOT_IDLE_MINUTES", "").strip()
+        try:
+            minutes = float(raw) if raw else (30.0 if _SESSION_SCOPED else 0.0)
+        except ValueError:
+            minutes = 0.0
+    return max(0.0, minutes) * 60.0
+
+
+def _evict_idle_slots(now: float | None = None) -> list[str]:
+    """Runs after each sync tool call, under _CALL_LOCK; at most once a minute."""
+    global _last_evict_check
+    idle_s = _slot_idle_seconds()
+    if idle_s <= 0 or _ts_execute_running:
+        return []
+    now = time.monotonic() if now is None else now
+    if now - _last_evict_check < _EVICT_CHECK_EVERY_S:
+        return []
+    _last_evict_check = now
+    try:
+        return s._slot_mgr.evict_idle(idle_s, now=now)
+    except Exception as exc:
+        print(f"[token-savior] Idle eviction failed: {exc}", file=sys.stderr)
+        return []
 
 
 # True only in the shared HTTP server: each MCP session then gets its own default
@@ -1744,10 +1803,15 @@ def _serveur_sdk2():
         extras["cache_hints"] = cache_hints
     rappels.update({k: v for k, v in extras.items() if k in accepte and v is not None})
     return Server("token-savior-recall", **rappels)
-async def main(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765):
-    global _SESSION_SCOPED
+async def main(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765,
+               stateless_mode: bool | None = None, slot_idle_minutes: float | None = None):
+    global _SESSION_SCOPED, _SLOT_IDLE_MINUTES
     if transport == "http":
         _SESSION_SCOPED = True
+    if stateless_mode is not None:
+        set_stateless(stateless_mode)
+    if slot_idle_minutes is not None:
+        _SLOT_IDLE_MINUTES = slot_idle_minutes
     # Aucun projet configure ? On en cherche, plutot que de demarrer aveugle.
     # Ici et pas a l'import : `_register_roots` tourne au niveau module, donc
     # deviner la-bas se declenchait dans chaque test important le serveur.
@@ -1837,6 +1901,9 @@ def parse_transport_args(argv: list[str] | None = None, env: dict[str, str] | No
                     default=env.get("TOKEN_SAVIOR_TRANSPORT", "stdio"))
     ap.add_argument("--host", default=env.get("TOKEN_SAVIOR_HTTP_HOST", "127.0.0.1"))
     ap.add_argument("--port", type=int, default=int(env.get("TOKEN_SAVIOR_HTTP_PORT", "8765")))
+    ap.add_argument("--stateless", action="store_true",
+                    default=env.get("TOKEN_SAVIOR_STATELESS", "").lower() in ("1", "true", "yes", "on"))
+    ap.add_argument("--slot-idle-minutes", type=float, default=None)
     ns, _unknown = ap.parse_known_args(argv)
     return ns
 
@@ -1846,7 +1913,9 @@ def main_sync():
     import asyncio
 
     ns = parse_transport_args(sys.argv[1:])
-    asyncio.run(main(ns.transport, ns.host, ns.port))
+    asyncio.run(main(ns.transport, ns.host, ns.port,
+                     stateless_mode=ns.stateless or None,
+                     slot_idle_minutes=ns.slot_idle_minutes))
 
 
 if __name__ == "__main__":

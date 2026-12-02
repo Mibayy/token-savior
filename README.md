@@ -449,6 +449,16 @@ the server default. One session never changes another's project, and `project=`
 does not become a default. stdio behaviour is unchanged. Works with the MCP Python
 SDK 1.x and 2.x; calls are still serialized by one lock.
 
+`--stateless` (or `TOKEN_SAVIOR_STATELESS=1`) removes the default project
+entirely: every project-scoped call must pass `project=` (or an absolute file
+path), `switch_project` is refused, and no call can change what another one
+resolves to.
+
+Idle indexes are unloaded to keep a long-lived process small: after
+`--slot-idle-minutes N` (or `TOKEN_SAVIOR_SLOT_IDLE_MINUTES`) without use, a
+project's cache is written and its index freed; the next call reloads it from
+the cache. Default: 30 minutes over HTTP, off over stdio; `0` disables it.
+
 ## Environment variables
 
 All optional. Values shown as `=1` also accept nothing else — set exactly `1`;
